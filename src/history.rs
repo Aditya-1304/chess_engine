@@ -68,7 +68,9 @@ impl Histories {
     /// Ordering score for a quiet move `ply` plies from the root, zero further down.
     #[inline(always)]
     pub fn low_ply(&self, ply: usize, m: Move) -> i32 {
-        if ply < LOW_PLIES { 6 * self.low_ply[ply][(m & 0xFFF) as usize] as i32 / (1 + ply as i32) } else { 0 }
+        // Fixed-point reciprocal of ply + 1; dividing here is measurably slow.
+        const WEIGHT: [i32; LOW_PLIES] = [6 * 1024, 3 * 1024, 2 * 1024, 1536, 1229];
+        if ply < LOW_PLIES { self.low_ply[ply][(m & 0xFFF) as usize] as i32 * WEIGHT[ply] / 1024 } else { 0 }
     }
 
     pub fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {

@@ -394,6 +394,35 @@ pub fn gives_direct_check(board: &Board, m: moves::Move) -> bool {
     attacks >> k & 1 != 0
 }
 
+/// Squares from which each piece type would attack the enemy king. Answers
+/// `gives_direct_check` for many moves of one position.
+pub struct CheckSquares([Bitboard; 6]);
+
+impl CheckSquares {
+    #[inline(always)]
+    pub fn new(board: &Board) -> Self {
+        let them = board.side_to_move.flip();
+        let k = board.king_sq[them as usize];
+        let diagonal = get_bishop_attacks(k, board.occupancy[2]);
+        let straight = get_rook_attacks(k, board.occupancy[2]);
+        let mut s = [0; 6];
+        s[PieceType::Pawn as usize] = pawn_attacks(them, k);
+        s[PieceType::Knight as usize] = knight_attacks(k);
+        s[PieceType::Bishop as usize] = diagonal;
+        s[PieceType::Rook as usize] = straight;
+        s[PieceType::Queen as usize] = diagonal | straight;
+        CheckSquares(s)
+    }
+
+    #[inline(always)]
+    pub fn given_by(&self, board: &Board, m: moves::Move) -> bool {
+        if moves::is_promotion(m) {
+            return gives_direct_check(board, m); // the pawn may uncover the line
+        }
+        self.0[board.piece_type_on_unchecked(moves::from_sq(m)) as usize] >> moves::to_sq(m) & 1 != 0
+    }
+}
+
 // --- Initialization Helpers ---
 
 // NOTE: We take *mut pointers to avoid creating references to static muts
@@ -742,6 +771,24 @@ mod tests {
                     assert_eq!(t.all >> sq & 1 != 0, is_square_attacked(&b, sq, c), "{fen} {sq}");
                 }
                 assert!(t.pawn & !t.minor == 0 && t.minor & !t.rook == 0 && t.rook & !t.all == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn check_squares_match_direct_checks() {
+        init();
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "3r4/4P3/4k3/8/8/2B2N2/1Q6/K2R4 w - - 0 1",
+        ] {
+            let b = Board::from_fen(fen).unwrap();
+            let c = CheckSquares::new(&b);
+            let mut list = MoveList::new();
+            generate_pseudo_legal_moves(&b, &mut list);
+            for &m in list.iter() {
+                assert_eq!(c.given_by(&b, m), gives_direct_check(&b, m), "{fen} {}", moves::format(m));
             }
         }
     }

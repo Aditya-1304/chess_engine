@@ -21,7 +21,9 @@ pub enum Stage {
 pub struct MovePicker {
     tt_move: Move,
     pub stage: Stage,
-    moves: [MaybeUninit<(i32, Move)>; 256],
+    // Kept apart so that finding the best score vectorises.
+    scores: [MaybeUninit<i32>; 256],
+    moves: [MaybeUninit<Move>; 256],
     len: usize,
     cur: usize,
     bad: [MaybeUninit<Move>; 64],
@@ -61,6 +63,7 @@ impl MovePicker {
         MovePicker {
             tt_move,
             stage: if tt_move != 0 { Stage::TTMove } else { Stage::GenNoisy },
+            scores: [const { MaybeUninit::uninit() }; 256],
             moves: [const { MaybeUninit::uninit() }; 256],
             len: 0,
             cur: 0,
@@ -83,18 +86,19 @@ impl MovePicker {
             return None;
         }
         // SAFETY: entries below `len` are initialised by fill().
-        let list = unsafe {
-            std::slice::from_raw_parts_mut(self.moves.as_mut_ptr().cast::<(i32, Move)>(), self.len)
+        let (scores, moves) = unsafe {
+            let n = self.len - self.cur;
+            (
+                std::slice::from_raw_parts_mut(self.scores.as_mut_ptr().add(self.cur).cast::<i32>(), n),
+                std::slice::from_raw_parts_mut(self.moves.as_mut_ptr().add(self.cur).cast::<Move>(), n),
+            )
         };
-        let mut best = self.cur;
-        for i in self.cur + 1..list.len() {
-            if list[i].0 > list[best].0 {
-                best = i;
-            }
-        }
-        list.swap(self.cur, best);
+        let top = scores.iter().fold(i32::MIN, |a, &s| a.max(s));
+        let best = scores.iter().position(|&s| s == top).unwrap_or(0);
+        scores.swap(0, best);
+        moves.swap(0, best);
         self.cur += 1;
-        Some(list[self.cur - 1])
+        Some((scores[0], moves[0]))
     }
 
     #[inline(always)]
@@ -103,7 +107,8 @@ impl MovePicker {
         self.cur = 0;
         for &m in list.iter() {
             if m != self.tt_move {
-                self.moves[self.len].write((score(m), m));
+                self.scores[self.len].write(score(m));
+                self.moves[self.len].write(m);
                 self.len += 1;
             }
         }
@@ -145,6 +150,7 @@ impl MovePicker {
                         movegen::generate_quiets(b, &mut list);
                         let (t, ply) = (self.threats, self.ply);
                         let prev = self.prev;
+                        let checks = movegen::CheckSquares::new(b);
                         self.fill(&list, |m| {
                             let pt = piece_to(b, m);
                             let mut s = 2 * h.main(b, m, t.all)
@@ -170,7 +176,7 @@ impl MovePicker {
                                     s -= v;
                                 }
                             }
-                            if movegen::gives_direct_check(b, m) {
+                            if checks.given_by(b, m) {
                                 s += 10000;
                             }
                             s

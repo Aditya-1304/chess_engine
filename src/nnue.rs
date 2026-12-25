@@ -397,24 +397,44 @@ unsafe fn propagate_simd<const VNNI: bool>(net: &Network, us: &Accumulator, them
                     _mm256_load_si256(bias.add(16).cast()),
                     _mm256_load_si256(bias.add(24).cast()),
                 ];
+                // Bit g is set if the four inputs starting at 4 * g are not all zero.
+                let mut nonzero = [0u64; 2];
                 for base in (0..$inputs).step_by(32) {
                     let v = _mm256_load_si256($input.add(base).cast());
                     let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)));
-                    let mut nz = !zeros as u32 & 0xFF;
-                    while nz != 0 {
-                        let g = base + 4 * nz.trailing_zeros() as usize;
-                        nz &= nz - 1;
-                        let x = _mm256_set1_epi32($input.add(g).cast::<i32>().read());
-                        let w = $weights.0[g / 4].as_ptr();
+                    nonzero[base / 256] |= (!zeros as u64 & 0xFF) << (base / 4 % 64);
+                }
+                macro_rules! add {
+                    ($sum:ident, $g:expr) => {{
+                        let g: usize = $g;
+                        let x = _mm256_set1_epi32($input.add(4 * g).cast::<i32>().read());
+                        let w = $weights.0[g].as_ptr();
                         for k in 0..4 {
                             let w = _mm256_load_si256(w.add(32 * k).cast());
-                            sum[k] = if VNNI {
-                                _mm256_dpbusd_avx_epi32(sum[k], x, w)
+                            $sum[k] = if VNNI {
+                                _mm256_dpbusd_avx_epi32($sum[k], x, w)
                             } else {
-                                _mm256_add_epi32(sum[k], _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones))
+                                _mm256_add_epi32($sum[k], _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones))
                             };
                         }
+                    }};
+                }
+                // Two independent sums, so an addition need not wait for the last.
+                let mut other = [zero; 4];
+                for (half, mut nz) in nonzero.into_iter().enumerate() {
+                    if nz.count_ones() & 1 != 0 {
+                        add!(sum, 64 * half + nz.trailing_zeros() as usize);
+                        nz &= nz - 1;
                     }
+                    while nz != 0 {
+                        add!(sum, 64 * half + nz.trailing_zeros() as usize);
+                        nz &= nz - 1;
+                        add!(other, 64 * half + nz.trailing_zeros() as usize);
+                        nz &= nz - 1;
+                    }
+                }
+                for k in 0..4 {
+                    sum[k] = _mm256_add_epi32(sum[k], other[k]);
                 }
                 let lo = _mm256_packs_epi32(
                     _mm256_srai_epi32(sum[0], WEIGHT_SCALE_BITS),
@@ -543,6 +563,12 @@ mod tests {
                         let acc = &fresh.nnue.stack[0].acc;
                         let slow = propagate_scalar(network(), &acc[us], &acc[us ^ 1]);
                         assert_eq!(fast, slow, "{}", b.to_fen());
+                        #[cfg(target_arch = "x86_64")]
+                        if is_x86_feature_detected!("avx2") {
+                            // Used by CPUs without VNNI.
+                            let avx2 = unsafe { propagate_avx2(network(), &acc[us], &acc[us ^ 1]) };
+                            assert_eq!(avx2, slow, "{}", b.to_fen());
+                        }
                     }
                 }
             }
