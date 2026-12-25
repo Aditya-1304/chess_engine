@@ -345,6 +345,39 @@ pub fn pawn_attack_span(board: &Board, c: Color) -> Bitboard {
     }
 }
 
+/// Squares attacked by one side, grouped by the cheapest attackers.
+#[derive(Clone, Copy, Default)]
+pub struct Threats {
+    pub pawn: Bitboard,
+    /// Attacked by a pawn, knight or bishop.
+    pub minor: Bitboard,
+    /// Attacked by a pawn, knight, bishop or rook.
+    pub rook: Bitboard,
+    pub all: Bitboard,
+}
+
+pub fn threats(board: &Board, c: Color) -> Threats {
+    let occ = board.occupancy[2];
+    let of = |pt: PieceType| bits(board.pieces[pt as usize][c as usize]);
+    let mut t = Threats { pawn: pawn_attack_span(board, c), ..Default::default() };
+    t.minor = t.pawn;
+    for sq in of(PieceType::Knight) {
+        t.minor |= knight_attacks(sq);
+    }
+    for sq in of(PieceType::Bishop) {
+        t.minor |= get_bishop_attacks(sq, occ);
+    }
+    t.rook = t.minor;
+    for sq in of(PieceType::Rook) {
+        t.rook |= get_rook_attacks(sq, occ);
+    }
+    t.all = t.rook | king_attacks(board.king_sq[c as usize]);
+    for sq in of(PieceType::Queen) {
+        t.all |= get_bishop_attacks(sq, occ) | get_rook_attacks(sq, occ);
+    }
+    t
+}
+
 /// Whether the piece on `m`'s destination would attack the enemy king.
 /// Discovered checks are deliberately not detected; this feeds heuristics only.
 #[inline(always)]
@@ -690,3 +723,26 @@ static ROOK_MAGIC_NUMBERS: [u64; 64] = [
     0x1089000400860001,
     0x4100089020c201,
 ];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threats_match_is_square_attacked() {
+        init();
+        for fen in [
+            crate::START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
+        ] {
+            let b = Board::from_fen(fen).unwrap();
+            for c in [Color::White, Color::Black] {
+                let t = threats(&b, c);
+                for sq in 0..64 {
+                    assert_eq!(t.all >> sq & 1 != 0, is_square_attacked(&b, sq, c), "{fen} {sq}");
+                }
+                assert!(t.pawn & !t.minor == 0 && t.minor & !t.rook == 0 && t.rook & !t.all == 0);
+            }
+        }
+    }
+}

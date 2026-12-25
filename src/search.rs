@@ -48,6 +48,8 @@ struct Frame {
     excluded: Move,
     cutoffs: u32,
     double_ext: i32,
+    /// Squares the opponent of the side to move attacks.
+    threats: u64,
     tt_pv: bool,
     in_check: bool,
 }
@@ -59,6 +61,7 @@ const FRAME: Frame = Frame {
     excluded: 0,
     cutoffs: 0,
     double_ext: 0,
+    threats: 0,
     tt_pv: false,
     in_check: false,
 };
@@ -203,6 +206,7 @@ impl SearchThread {
         self.stopped = false;
         self.nmp_min_ply = 0;
         self.stack.fill(FRAME);
+        self.hist.new_search();
         self.tb = syzygy::get_global_syzygy();
         board.nnue.reset();
         self.root_moves = legal_moves(board).into_iter().map(|mv| RootMove { mv, nodes: 0 }).collect();
@@ -420,7 +424,8 @@ impl SearchThread {
         {
             if tt_score >= beta && tt_move != 0 && !tt_noisy && movegen::is_pseudo_legal(b, tt_move) {
                 let prev = self.prev_moves(i);
-                self.hist.update_quiet(b, tt_move, &prev, (120 * depth).min(1200));
+                let threats = movegen::threats(b, b.side_to_move.flip()).all;
+                self.hist.update_quiet(b, tt_move, &prev, threats, (120 * depth).min(1200));
             }
             return tt_score;
         }
@@ -465,6 +470,9 @@ impl SearchThread {
                 }
             }
         }
+
+        let threats = movegen::threats(b, b.side_to_move.flip());
+        self.stack[i].threats = threats.all;
 
         // Static evaluation.
         let correction = if in_check { 0 } else { self.correction(b, i) };
@@ -518,7 +526,7 @@ impl SearchThread {
             let last = self.stack[i - 1];
             if last.mv != 0 && last.static_eval != NONE && !moves::is_noisy(last.mv) {
                 let swing = -(last.static_eval + static_eval);
-                self.hist.update_main_for(b.side_to_move.flip(), last.mv, (swing * 6).clamp(-900, 900));
+                self.hist.update_main_for(b.side_to_move.flip(), last.mv, last.threats, (swing * 6).clamp(-900, 900));
             }
         }
 
@@ -621,7 +629,7 @@ impl SearchThread {
         }
 
         let prev = self.prev_moves(i);
-        let mut picker = MovePicker::new(b, tt_move, prev);
+        let mut picker = MovePicker::new(b, tt_move, prev, threats, ply);
         let mut best_move = 0;
         let mut count = 0;
         let alpha_orig = alpha;
@@ -640,7 +648,7 @@ impl SearchThread {
             let history = if noisy {
                 self.hist.capture(b, m)
             } else {
-                self.hist.main(b, m)
+                self.hist.main(b, m, threats.all)
                     + self.hist.cont(prev[0], pt)
                     + self.hist.cont(prev[1], pt)
                     + self.hist.pawn(b, pt) / 2
@@ -812,9 +820,11 @@ impl SearchThread {
             if moves::is_noisy(best_move) {
                 self.hist.update_capture(b, best_move, bonus);
             } else {
-                self.hist.update_quiet(b, best_move, &prev, bonus);
+                self.hist.update_quiet(b, best_move, &prev, threats.all, bonus);
+                self.hist.update_low_ply(ply, best_move, bonus);
                 for &m in quiets.as_slice() {
-                    self.hist.update_quiet(b, m, &prev, malus);
+                    self.hist.update_quiet(b, m, &prev, threats.all, malus);
+                    self.hist.update_low_ply(ply, m, malus);
                 }
             }
             for &m in noisies.as_slice() {
@@ -826,7 +836,7 @@ impl SearchThread {
             if last.mv != 0 && !moves::is_noisy(last.mv) {
                 let before = if ply >= 2 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
                 self.hist.update_cont(&before, last.piece_to, stat_bonus(depth));
-                self.hist.update_main_for(us.flip(), last.mv, stat_bonus(depth) / 2);
+                self.hist.update_main_for(us.flip(), last.mv, last.threats, stat_bonus(depth) / 2);
             }
         }
 
@@ -939,7 +949,7 @@ impl SearchThread {
         }
 
         let mut picker = if in_check {
-            MovePicker::new(b, tt_move, self.prev_moves(i))
+            MovePicker::new(b, tt_move, self.prev_moves(i), movegen::threats(b, b.side_to_move.flip()), ply)
         } else {
             MovePicker::noisy(b, tt_move, -60)
         };

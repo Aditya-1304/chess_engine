@@ -1,10 +1,12 @@
 //! Move-ordering and evaluation-correction statistics gathered during search.
 use crate::board::Board;
 use crate::moves::{self, Move};
-use crate::types::{Color, PieceType};
+use crate::types::{Bitboard, Color, PieceType};
 
 const MAX_HISTORY: i32 = 16384;
 const PAWN_SLOTS: usize = 1024;
+/// Plies from the root that have their own butterfly table.
+pub const LOW_PLIES: usize = 5;
 const CORR_SLOTS: usize = 16384;
 const CORR_LIMIT: i32 = 1024;
 
@@ -22,7 +24,10 @@ fn gravity(entry: &mut i16, bonus: i32, max: i32) {
 }
 
 pub struct Histories {
-    main: [[i16; 4096]; 2],
+    /// Indexed by colour, then by whether the from/to squares are attacked.
+    main: [[[i16; 4096]; 4]; 2],
+    /// Quiet moves near the root; forgotten at the start of every search.
+    low_ply: [[i16; 4096]; LOW_PLIES],
     capture: [[i16; 6]; PIECE_TO],
     pawn: [[i16; PIECE_TO]; PAWN_SLOTS],
     cont: [[i16; PIECE_TO]; PIECE_TO + 1],
@@ -35,6 +40,12 @@ pub struct Histories {
 #[inline(always)]
 pub fn piece_to(b: &Board, m: Move) -> PieceTo {
     b.piece_on[moves::from_sq(m) as usize] as usize * 64 + moves::to_sq(m) as usize
+}
+
+/// Which quadrant of the butterfly table `m` uses, given the enemy's attacks.
+#[inline(always)]
+fn danger(m: Move, threats: Bitboard) -> usize {
+    ((threats >> moves::from_sq(m) & 1) << 1 | threats >> moves::to_sq(m) & 1) as usize
 }
 
 #[inline(always)]
@@ -50,14 +61,30 @@ impl Histories {
         unsafe { Box::new_zeroed().assume_init() }
     }
 
+    pub fn new_search(&mut self) {
+        self.low_ply = [[0; 4096]; LOW_PLIES];
+    }
+
+    /// Ordering score for a quiet move `ply` plies from the root, zero further down.
+    #[inline(always)]
+    pub fn low_ply(&self, ply: usize, m: Move) -> i32 {
+        if ply < LOW_PLIES { 6 * self.low_ply[ply][(m & 0xFFF) as usize] as i32 / (1 + ply as i32) } else { 0 }
+    }
+
+    pub fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {
+        if ply < LOW_PLIES {
+            gravity(&mut self.low_ply[ply][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
+        }
+    }
+
     #[inline(always)]
     pub fn capture(&self, b: &Board, m: Move) -> i32 {
         self.capture[piece_to(b, m)][victim(b, m)] as i32
     }
 
     #[inline(always)]
-    pub fn main(&self, b: &Board, m: Move) -> i32 {
-        self.main[b.side_to_move as usize][(m & 0xFFF) as usize] as i32
+    pub fn main(&self, b: &Board, m: Move, threats: Bitboard) -> i32 {
+        self.main[b.side_to_move as usize][danger(m, threats)][(m & 0xFFF) as usize] as i32
     }
 
     #[inline(always)]
@@ -74,15 +101,16 @@ impl Histories {
         gravity(&mut self.capture[piece_to(b, m)][victim(b, m)], bonus, MAX_HISTORY);
     }
 
-    /// Butterfly update for a move `c` has already made on the board.
-    pub fn update_main_for(&mut self, c: Color, m: Move, bonus: i32) {
-        gravity(&mut self.main[c as usize][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
+    /// Butterfly update for a move `c` has already made on the board; `threats`
+    /// are the attacks it faced beforehand.
+    pub fn update_main_for(&mut self, c: Color, m: Move, threats: Bitboard, bonus: i32) {
+        gravity(&mut self.main[c as usize][danger(m, threats)][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
     }
 
     /// `prev` holds the moves made 1, 2, 4 and 6 plies ago.
-    pub fn update_quiet(&mut self, b: &Board, m: Move, prev: &[PieceTo; 4], bonus: i32) {
+    pub fn update_quiet(&mut self, b: &Board, m: Move, prev: &[PieceTo; 4], threats: Bitboard, bonus: i32) {
         let pt = piece_to(b, m);
-        gravity(&mut self.main[b.side_to_move as usize][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
+        self.update_main_for(b.side_to_move, m, threats, bonus);
         gravity(&mut self.pawn[b.keys.pawn as usize % PAWN_SLOTS][pt], bonus, MAX_HISTORY);
         self.update_cont(prev, pt, bonus);
     }

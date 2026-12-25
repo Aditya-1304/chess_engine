@@ -1,7 +1,7 @@
 //! Staged move ordering: moves are generated and scored only when needed.
 use crate::board::Board;
 use crate::history::{piece_to, Histories, PieceTo};
-use crate::movegen;
+use crate::movegen::{self, Threats};
 use crate::moves::{self, Move, MoveList};
 use crate::see::{see_ge, PIECE_VALUE};
 use crate::types::PieceType;
@@ -32,20 +32,31 @@ pub struct MovePicker {
     noisy_only: bool,
     pub skip_quiets: bool,
     prev: [PieceTo; 4],
+    threats: Threats,
+    ply: usize,
 }
 
 impl MovePicker {
-    pub fn new(b: &Board, tt_move: Move, prev: [PieceTo; 4]) -> Self {
-        Self::build(b, tt_move, prev, 0, false)
+    /// `threats` are the squares the opponent attacks.
+    pub fn new(b: &Board, tt_move: Move, prev: [PieceTo; 4], threats: Threats, ply: usize) -> Self {
+        Self::build(b, tt_move, prev, threats, ply, 0, false)
     }
 
     /// Only captures and queen promotions that win at least `threshold`.
     pub fn noisy(b: &Board, tt_move: Move, threshold: i32) -> Self {
         let tt = if moves::is_noisy(tt_move) { tt_move } else { 0 };
-        Self::build(b, tt, [0; 4], threshold, true)
+        Self::build(b, tt, [0; 4], Threats::default(), 0, threshold, true)
     }
 
-    fn build(b: &Board, tt_move: Move, prev: [PieceTo; 4], threshold: i32, noisy_only: bool) -> Self {
+    fn build(
+        b: &Board,
+        tt_move: Move,
+        prev: [PieceTo; 4],
+        threats: Threats,
+        ply: usize,
+        threshold: i32,
+        noisy_only: bool,
+    ) -> Self {
         let tt_move = if movegen::is_pseudo_legal(b, tt_move) { tt_move } else { 0 };
         MovePicker {
             tt_move,
@@ -60,6 +71,8 @@ impl MovePicker {
             noisy_only,
             skip_quiets: false,
             prev,
+            threats,
+            ply,
         }
     }
 
@@ -130,18 +143,25 @@ impl MovePicker {
                     if !self.skip_quiets {
                         let mut list = MoveList::new();
                         movegen::generate_quiets(b, &mut list);
-                        let danger = movegen::pawn_attack_span(b, b.side_to_move.flip());
+                        let (t, ply) = (self.threats, self.ply);
                         let prev = self.prev;
                         self.fill(&list, |m| {
                             let pt = piece_to(b, m);
-                            let mut s = 2 * h.main(b, m)
+                            let mut s = 2 * h.main(b, m, t.all)
                                 + 2 * h.pawn(b, pt)
                                 + 2 * h.cont(prev[0], pt)
                                 + 2 * h.cont(prev[1], pt)
                                 + h.cont(prev[2], pt)
-                                + h.cont(prev[3], pt);
+                                + h.cont(prev[3], pt)
+                                + h.low_ply(ply, m);
                             let piece = b.piece_type_on_unchecked(moves::from_sq(m));
                             if piece != PieceType::Pawn && piece != PieceType::King {
+                                // Attacked by something cheaper than itself.
+                                let danger = match piece {
+                                    PieceType::Queen => t.rook,
+                                    PieceType::Rook => t.minor,
+                                    _ => t.pawn,
+                                };
                                 let v = PIECE_VALUE[piece as usize] * 12;
                                 if danger >> moves::from_sq(m) & 1 != 0 {
                                     s += v;
