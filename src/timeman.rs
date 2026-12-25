@@ -25,7 +25,8 @@ impl TimeManager {
         TimeManager { start: Instant::now(), soft: f64::MAX, hard: u64::MAX, fixed: true, node_limit: u64::MAX }
     }
 
-    pub fn new(c: &Clock, overhead: u64) -> Self {
+    /// `move_number` is the full-move number of the game, starting at 1.
+    pub fn new(c: &Clock, overhead: u64, move_number: u32) -> Self {
         let mut tm = Self::unlimited();
         tm.node_limit = c.nodes.unwrap_or(u64::MAX);
         if let Some(t) = c.move_time {
@@ -40,9 +41,11 @@ impl TimeManager {
                     (0.8 * base, if n < 2.0 { 0.9 * t } else { (4.0 * base).min(0.7 * t) })
                 }
                 None => {
-                    // Spends most of the clock by about move 60; the share is of
-                    // what remains, so it can never run out.
-                    let base = t / 18.0 + 0.85 * inc;
+                    // A share of what remains, so it can never run out. The share
+                    // grows from 0.6 to 1.3 times 1/18 as the game goes on: the
+                    // middlegame needs the time more than the opening does.
+                    let phase = 1.3 - 0.75 * (-(move_number as f64) / 22.0).exp();
+                    let base = phase * t / 18.0 + 0.85 * inc;
                     (0.7 * base, (4.0 * base).min(0.5 * t))
                 }
             };
@@ -79,5 +82,29 @@ impl TimeManager {
         let effort = (2.1 - 1.55 * effort).clamp(0.55, 1.8);
         let falling = (1.0 + drop as f64 / 120.0).clamp(0.8, 1.6);
         self.elapsed_ms() as f64 >= (self.soft * stable * effort * falling).min(self.hard as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spends_more_later_but_never_too_much() {
+        let at = |time, inc, n| {
+            TimeManager::new(&Clock { time: Some(time), inc, ..Clock::default() }, 30, n)
+        };
+        let (opening, middle, late) = (at(300_000, 3000, 1), at(300_000, 3000, 25), at(300_000, 3000, 60));
+        assert!(opening.soft < 0.7 * middle.soft && middle.soft < late.soft);
+        for time in [0, 1, 20, 50, 200, 1000, 60_000] {
+            for inc in [0, 10, 5000] {
+                for n in [0, 1, 40, 500, u32::MAX] {
+                    let tm = at(time, inc, n);
+                    let left = time.saturating_sub(30).max(1);
+                    assert!(tm.hard >= 1 && tm.hard <= (left / 2).max(1), "{time} {inc} {n}");
+                    assert!(tm.soft <= tm.hard as f64 + 1.0);
+                }
+            }
+        }
     }
 }

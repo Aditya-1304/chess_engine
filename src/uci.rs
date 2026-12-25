@@ -202,7 +202,7 @@ impl Engine {
             }
         }
 
-        let tm = TimeManager::new(&clock, self.overhead);
+        let tm = TimeManager::new(&clock, self.overhead, self.board.fullmove_number);
         let r = self.pool.search(&self.board, depth, tm, false);
         // `go infinite` must not answer before `stop`.
         while analysis && !self.pool.shared.stop.load(Relaxed) {

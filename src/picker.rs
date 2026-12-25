@@ -176,7 +176,8 @@ impl MovePicker {
                                     s -= v;
                                 }
                             }
-                            if checks.given_by(b, m) {
+                            // A check is worth trying early unless it just loses material.
+                            if checks.given_by(b, m) && see_ge(b, m, -75) {
                                 s += 10000;
                             }
                             s
