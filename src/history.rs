@@ -2,11 +2,13 @@
 use crate::board::Board;
 use crate::moves::{self, Move};
 use crate::types::{Bitboard, Color, PieceType};
+use std::sync::atomic::{AtomicI16, Ordering::Relaxed};
 
 const MAX_HISTORY: i32 = 16384;
 const PAWN_SLOTS: usize = 1024;
 /// Plies from the root that have their own butterfly table.
 pub const LOW_PLIES: usize = 5;
+/// Correction slots per thread; a power of two.
 const CORR_SLOTS: usize = 16384;
 const CORR_LIMIT: i32 = 1024;
 
@@ -23,6 +25,49 @@ fn gravity(entry: &mut i16, bonus: i32, max: i32) {
     *entry = (e + b - e * b.abs() / max) as i16;
 }
 
+/// `gravity` for an entry other threads may be updating. A lost update is harmless.
+#[inline(always)]
+fn shared_gravity(entry: &AtomicI16, bonus: i32, max: i32) {
+    let mut e = entry.load(Relaxed);
+    gravity(&mut e, bonus, max);
+    entry.store(e, Relaxed);
+}
+
+/// Evaluation errors by position structure. All threads learn into one copy, so
+/// what one of them finds out improves the evaluation of every other.
+pub struct SharedCorrections {
+    slots: Box<[Corrections]>,
+}
+
+/// One slot; each field is looked up with its own hash. Indexed by side to move.
+#[derive(Default)]
+struct Corrections {
+    pawn: [AtomicI16; 2],
+    minor: [AtomicI16; 2],
+    non_pawn: [[AtomicI16; 2]; 2],
+}
+
+impl SharedCorrections {
+    /// Grows with the thread count, so that sharing does not mean more collisions.
+    pub fn new(threads: usize) -> Self {
+        let n = CORR_SLOTS * threads.max(1).next_power_of_two();
+        SharedCorrections { slots: (0..n).map(|_| Corrections::default()).collect() }
+    }
+
+    #[inline(always)]
+    fn at(&self, key: u64) -> &Corrections {
+        &self.slots[key as usize & (self.slots.len() - 1)]
+    }
+
+    pub fn clear(&self) {
+        for c in &self.slots {
+            for e in c.pawn.iter().chain(&c.minor).chain(c.non_pawn.iter().flatten()) {
+                e.store(0, Relaxed);
+            }
+        }
+    }
+}
+
 pub struct Histories {
     /// Indexed by colour, then by whether the from/to squares are attacked.
     main: [[[i16; 4096]; 4]; 2],
@@ -31,9 +76,6 @@ pub struct Histories {
     capture: [[i16; 6]; PIECE_TO],
     pawn: [[i16; PIECE_TO]; PAWN_SLOTS],
     cont: [[i16; PIECE_TO]; PIECE_TO + 1],
-    corr_pawn: [[i16; CORR_SLOTS]; 2],
-    corr_minor: [[i16; CORR_SLOTS]; 2],
-    corr_non_pawn: [[[i16; CORR_SLOTS]; 2]; 2],
     corr_cont: [[i16; PIECE_TO]; PIECE_TO + 1],
 }
 
@@ -127,27 +169,33 @@ impl Histories {
 
     /// Learned error of the static evaluation in positions like this one.
     #[inline(always)]
-    pub fn correction(&self, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo) -> i32 {
+    pub fn correction(&self, shared: &SharedCorrections, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo) -> i32 {
         let us = b.side_to_move as usize;
-        let slot = |k: u64| k as usize % CORR_SLOTS;
-        let mut v = 12 * self.corr_pawn[us][slot(b.keys.pawn)] as i32
-            + 8 * self.corr_minor[us][slot(b.keys.minor)] as i32
-            + 11 * self.corr_non_pawn[us][0][slot(b.keys.non_pawn[0])] as i32
-            + 11 * self.corr_non_pawn[us][1][slot(b.keys.non_pawn[1])] as i32;
+        let mut v = 12 * shared.at(b.keys.pawn).pawn[us].load(Relaxed) as i32
+            + 8 * shared.at(b.keys.minor).minor[us].load(Relaxed) as i32
+            + 11 * shared.at(b.keys.non_pawn[0]).non_pawn[0][us].load(Relaxed) as i32
+            + 11 * shared.at(b.keys.non_pawn[1]).non_pawn[1][us].load(Relaxed) as i32;
         if last != NO_MOVE {
             v += 8 * (self.corr_cont[prev2][last] as i32 + self.corr_cont[prev4][last] as i32);
         }
         v / 128
     }
 
-    pub fn update_correction(&mut self, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo, bonus: i32) {
+    pub fn update_correction(
+        &mut self,
+        shared: &SharedCorrections,
+        b: &Board,
+        last: PieceTo,
+        prev2: PieceTo,
+        prev4: PieceTo,
+        bonus: i32,
+    ) {
         let us = b.side_to_move as usize;
-        let slot = |k: u64| k as usize % CORR_SLOTS;
         let bonus = bonus.clamp(-CORR_LIMIT / 4, CORR_LIMIT / 4);
-        gravity(&mut self.corr_pawn[us][slot(b.keys.pawn)], bonus, CORR_LIMIT);
-        gravity(&mut self.corr_minor[us][slot(b.keys.minor)], bonus, CORR_LIMIT);
+        shared_gravity(&shared.at(b.keys.pawn).pawn[us], bonus, CORR_LIMIT);
+        shared_gravity(&shared.at(b.keys.minor).minor[us], bonus, CORR_LIMIT);
         for c in 0..2 {
-            gravity(&mut self.corr_non_pawn[us][c][slot(b.keys.non_pawn[c])], bonus, CORR_LIMIT);
+            shared_gravity(&shared.at(b.keys.non_pawn[c]).non_pawn[c][us], bonus, CORR_LIMIT);
         }
         if last != NO_MOVE {
             for p in [prev2, prev4] {

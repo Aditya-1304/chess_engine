@@ -77,6 +77,8 @@ pub struct SearchResult {
     pub score: i32,
     pub depth: i32,
     pub pv: Vec<Move>,
+    /// Changed after the last completed iteration, so not yet reported.
+    pub unreported: bool,
 }
 
 /// Search state owned by one thread. Histories persist between searches.
@@ -95,6 +97,11 @@ pub struct SearchThread {
     /// Null move is disabled below this ply while verifying a null-move cutoff.
     nmp_min_ply: usize,
     root_depth: i32,
+    /// This thread's best move so far, searched first at the root.
+    root_best: Move,
+    /// Latest score of the best root move in this window, or `NONE` before the
+    /// first root move is finished.
+    root_score: i32,
     stopped: bool,
     tb: Option<SyzygyTB>,
     pub tm: TimeManager,
@@ -174,6 +181,8 @@ impl SearchThread {
             sel_depth: 0,
             nmp_min_ply: 0,
             root_depth: 0,
+            root_best: 0,
+            root_score: NONE,
             stopped: false,
             tb: None,
             tm: TimeManager::unlimited(),
@@ -219,6 +228,7 @@ impl SearchThread {
         best.pv.push(self.root_moves[0].mv);
 
         let mut stability = 0;
+        let mut voted = false;
         let mut avg_score = 0;
         for depth in 1..=max_depth.clamp(1, MAX_PLY as i32 - 1) {
             self.root_depth = depth;
@@ -234,10 +244,15 @@ impl SearchThread {
             let mut fail_highs = 0;
             let score = loop {
                 let d = (depth - fail_highs).max(1);
+                self.root_best = if depth > 1 { best.pv[0] } else { 0 };
+                self.root_score = NONE;
                 let s = self.search::<true>(board, alpha, beta, d, 0, false);
                 if self.stopped {
                     break s;
                 }
+                // Kept in case time runs out during the re-search.
+                best.score = s;
+                best.unreported = true;
                 if s <= alpha {
                     beta = (alpha + beta) / 2;
                     alpha = (s - delta).max(-INF);
@@ -258,6 +273,16 @@ impl SearchThread {
             };
 
             if self.stopped {
+                // Root moves finished before the clock ran out still count: the
+                // old best move came first, so a new one has beaten it. A loss is
+                // not trusted, as an unsearched move might avoid it.
+                if self.root_score != NONE && !is_loss(self.root_score) {
+                    best.score = self.root_score;
+                    best.unreported = true;
+                    if self.pv_len[0] > 0 {
+                        best.pv = self.pv[0][..self.pv_len[0]].to_vec();
+                    }
+                }
                 break;
             }
             let old_move = best.pv[0];
@@ -266,6 +291,7 @@ impl SearchThread {
             }
             best.score = score;
             best.depth = depth;
+            best.unreported = false;
             avg_score = if depth == 1 { score } else { (avg_score + score) / 2 }.clamp(-600, 600);
             stability = if best.pv[0] == old_move { stability + 1 } else { 0 };
 
@@ -275,10 +301,19 @@ impl SearchThread {
                 if !self.silent {
                     self.report(&best);
                 }
-                let spent = self.root_moves.iter().find(|r| r.mv == best.pv[0]).map_or(0, |r| r.nodes);
-                let effort = spent as f64 / self.nodes.max(1) as f64;
-                let drop = if depth > 5 { prev_score - score } else { 0 };
-                if self.tm.should_stop(depth, stability, effort, drop, self.root_moves.len()) {
+            }
+            // Every thread judges the time from its own search; the majority decides.
+            let spent = self.root_moves.iter().find(|r| r.mv == best.pv[0]).map_or(0, |r| r.nodes);
+            let effort = spent as f64 / self.nodes.max(1) as f64;
+            let drop = if depth > 5 { prev_score - score } else { 0 };
+            let enough = self.tm.should_stop(depth, stability, effort, drop, self.root_moves.len());
+            if enough != voted {
+                voted = enough;
+                let votes = &self.shared.stop_votes;
+                if !enough {
+                    votes.fetch_sub(1, Relaxed);
+                } else if votes.fetch_add(1, Relaxed) + 1 >= self.shared.stop_majority() {
+                    self.shared.stop.store(true, Relaxed);
                     break;
                 }
             }
@@ -289,7 +324,7 @@ impl SearchThread {
         best
     }
 
-    fn report(&self, r: &SearchResult) {
+    pub fn report(&self, r: &SearchResult) {
         let ms = self.tm.elapsed_ms().max(1);
         let nodes = self.shared.nodes.load(Relaxed);
         let pv: Vec<String> = r.pv.iter().map(|&m| moves::format(m)).collect();
@@ -320,6 +355,7 @@ impl SearchThread {
     #[inline(always)]
     fn correction(&self, b: &Board, i: usize) -> i32 {
         self.hist.correction(
+            &self.shared.corrections,
             b,
             self.stack[i - 1].piece_to,
             self.stack[i - 2].piece_to,
@@ -405,7 +441,8 @@ impl SearchThread {
         let excluded = self.stack[i].excluded;
         let hash = b.zobrist_hash;
         let tt = if excluded == 0 { self.shared.tt.probe(hash) } else { None };
-        let tt_move = tt.map_or(0, |t| t.mv);
+        // Other threads overwrite the root's entry, so the root uses its own move.
+        let tt_move = if root && self.root_best != 0 { self.root_best } else { tt.map_or(0, |t| t.mv) };
         let tt_score = tt.map_or(NONE, |t| score_from_tt(t.score, ply));
         let tt_bound = tt.map_or(Bound::None, |t| t.bound);
         let tt_depth = tt.map_or(-1, |t| t.depth);
@@ -777,6 +814,9 @@ impl SearchThread {
                 if let Some(rm) = self.root_moves.iter_mut().find(|rm| rm.mv == m) {
                     rm.nodes += spent;
                 }
+                if count == 1 || s > alpha {
+                    self.root_score = s;
+                }
             }
 
             if s > best {
@@ -870,6 +910,7 @@ impl SearchThread {
                 && !(bound == Bound::Upper && best >= static_eval)
             {
                 self.hist.update_correction(
+                    &self.shared.corrections,
                     b,
                     self.stack[i - 1].piece_to,
                     self.stack[i - 2].piece_to,

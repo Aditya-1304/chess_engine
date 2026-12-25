@@ -1,9 +1,11 @@
 //! Lazy SMP: all threads search the same root and share the transposition table.
 use crate::board::Board;
+use crate::history::SharedCorrections;
+use crate::moves::Move;
 use crate::search::{SearchResult, SearchThread, WIN_BOUND};
 use crate::timeman::TimeManager;
 use crate::tt::TranspositionTable;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Keeps independently written fields on separate cache lines.
@@ -19,8 +21,52 @@ impl<T> std::ops::Deref for Padded<T> {
 
 pub struct SharedState {
     pub tt: TranspositionTable,
+    pub corrections: SharedCorrections,
     pub stop: Arc<AtomicBool>,
     pub nodes: Padded<AtomicU64>,
+    /// Threads that currently think enough time has been spent.
+    pub stop_votes: Padded<AtomicUsize>,
+    threads: usize,
+}
+
+impl SharedState {
+    fn new(threads: usize, hash_mb: usize, stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(SharedState {
+            tt: TranspositionTable::new(hash_mb),
+            corrections: SharedCorrections::new(threads),
+            stop,
+            nodes: Padded(AtomicU64::new(0)),
+            stop_votes: Padded(AtomicUsize::new(0)),
+            threads,
+        })
+    }
+
+    /// Votes needed to end the search: 65% of the threads, rounded up.
+    pub fn stop_majority(&self) -> usize {
+        (self.threads * 65).div_ceil(100)
+    }
+}
+
+/// Picks the thread whose move to play. Each thread votes for its move, with more
+/// weight the deeper it searched and the better the score it found.
+fn elect(results: &[SearchResult]) -> usize {
+    let top = results.iter().map(|r| r.score).max().unwrap_or(0);
+    if top >= WIN_BOUND {
+        // A proven win needs no vote; take the fastest one.
+        return results.iter().position(|r| r.score == top).unwrap_or(0);
+    }
+    // One wildly pessimistic thread must not flatten everyone else's weight.
+    let lowest = results.iter().map(|r| r.score).min().unwrap_or(0).max(results[0].score - 200);
+    let weight = |r: &SearchResult| (r.score.max(lowest) - lowest + 14) as i64 * r.depth as i64;
+    let votes = |m: Option<&Move>| -> i64 { results.iter().filter(|r| r.pv.first() == m).map(weight).sum() };
+    let mut best = 0;
+    for i in 1..results.len() {
+        let key = |i: usize| (votes(results[i].pv.first()), weight(&results[i]));
+        if key(i) > key(best) {
+            best = i;
+        }
+    }
+    best
 }
 
 pub struct ThreadPool {
@@ -32,11 +78,7 @@ pub struct ThreadPool {
 impl ThreadPool {
     /// `stop` is shared with the UCI input loop.
     pub fn new(threads: usize, hash_mb: usize, stop: Arc<AtomicBool>) -> Self {
-        let shared = Arc::new(SharedState {
-            tt: TranspositionTable::new(hash_mb),
-            stop,
-            nodes: Padded(AtomicU64::new(0)),
-        });
+        let shared = SharedState::new(threads, hash_mb, stop);
         let threads = (0..threads).map(|id| SearchThread::new(id, Arc::clone(&shared))).collect();
         ThreadPool { shared, threads, hash_mb }
     }
@@ -48,11 +90,7 @@ impl ThreadPool {
         let stop = Arc::clone(&self.shared.stop);
         // Free the old table first so both never exist at once.
         self.threads.clear();
-        self.shared = Arc::new(SharedState {
-            tt: TranspositionTable::new(1),
-            stop: Arc::clone(&stop),
-            nodes: Padded(AtomicU64::new(0)),
-        });
+        self.shared = SharedState::new(1, 1, Arc::clone(&stop));
         *self = ThreadPool::new(threads, hash_mb, stop);
     }
 
@@ -66,6 +104,7 @@ impl ThreadPool {
 
     pub fn search(&mut self, board: &Board, depth: i32, tm: TimeManager, silent: bool) -> SearchResult {
         self.shared.nodes.store(0, Relaxed);
+        self.shared.stop_votes.store(0, Relaxed);
         self.shared.tt.new_search();
         for t in &mut self.threads {
             t.tm = tm.clone();
@@ -94,22 +133,17 @@ impl ThreadPool {
             handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
         });
 
-        // Prefer a helper only if it is at least as deep and more optimistic,
-        // or found a proven win the main thread did not.
-        let mut best = 0;
-        for i in 1..results.len() {
-            let (a, r) = (&results[best], &results[i]);
-            if (r.depth >= a.depth && r.score > a.score && r.depth > 0)
-                || (r.score >= WIN_BOUND && r.score > a.score)
-            {
-                best = i;
-            }
+        let best = elect(&results);
+        if (best != 0 || results[0].unreported) && !silent {
+            // Keep the last line shown consistent with the move played.
+            self.threads[0].report(&results[best]);
         }
         results.into_iter().nth(best).unwrap()
     }
 
     pub fn clear(&mut self) {
         self.shared.tt.clear();
+        self.shared.corrections.clear();
         for t in &mut self.threads {
             t.hist = crate::history::Histories::new();
         }
@@ -117,5 +151,28 @@ impl ThreadPool {
 
     pub fn total_nodes(&self) -> u64 {
         self.shared.nodes.load(Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(mv: Move, score: i32, depth: i32) -> SearchResult {
+        SearchResult { score, depth, pv: vec![mv], ..Default::default() }
+    }
+
+    #[test]
+    fn threads_vote_on_the_move() {
+        // Agreement beats a single slightly more optimistic thread.
+        let r = [result(1, 20, 20), result(2, 30, 20), result(1, 22, 21), result(1, 21, 20)];
+        assert_eq!(elect(&r), 2);
+        // A proven win is always played, the fastest first.
+        let r = [result(1, 500, 30), result(2, WIN_BOUND + 5, 12), result(3, WIN_BOUND + 9, 11)];
+        assert_eq!(elect(&r), 2);
+        // A lone thread that sees a loss does not decide for the others.
+        let r = [result(1, 10, 20), result(2, -WIN_BOUND, 20), result(1, 5, 20)];
+        assert_eq!(elect(&r), 0);
+        assert_eq!(elect(&[result(1, -WIN_BOUND, 9)]), 0);
     }
 }
