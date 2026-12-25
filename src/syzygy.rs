@@ -3,6 +3,7 @@ use crate::movegen;
 use crate::types::{Color, PieceType, Square};
 use pyrrhic_rs::{EngineAdapter, TableBases, WdlProbeResult, DtzProbeValue};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::RwLock;
 
 #[derive(Clone)]
@@ -41,34 +42,66 @@ impl EngineAdapter for SyzygyAdapter {
 
 pub type SyzygyTB = TableBases<SyzygyAdapter>;
 
+static MAX_PIECES: AtomicU32 = AtomicU32::new(0);
+
 // Global storage for TableBases
 pub static SYZYGY_TB: RwLock<Option<SyzygyTB>> = RwLock::new(None);
 
 pub fn init_global_syzygy(path: &str) {
+    let mut lock = SYZYGY_TB.write().unwrap();
+    // The library allows one live instance, so drop the old one first.
+    *lock = None;
+    MAX_PIECES.store(0, Relaxed);
     match TableBases::<SyzygyAdapter>::new(path) {
         Ok(tb) => {
-            println!("info string Syzygy tablebases found at: {}", path);
-            println!("info string Syzygy max pieces: {}", tb.max_pieces());
-            let mut lock = SYZYGY_TB.write().unwrap();
+            let pieces = largest_table(path);
+            MAX_PIECES.store(pieces, Relaxed);
+            println!("info string Syzygy: up to {pieces} pieces from {path}");
             *lock = Some(tb);
         }
-        Err(e) => {
-            println!("info string Syzygy init failed: {:?}", e);
-        }
+        Err(e) => println!("info string Syzygy init failed for {path}: {e:?}"),
     }
 }
 
-pub fn auto_load() {
-    if Path::new("syzygy").exists() {
-        init_global_syzygy("syzygy");
-        return;
-    }
+/// Piece count of the largest WDL table actually present. The library's own
+/// `max_pieces` can report its compile-time limit instead.
+fn largest_table(paths: &str) -> u32 {
+    paths
+        .split(if cfg!(windows) { ';' } else { ':' })
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".rtbw")?.len() as u32 - 1))
+        .max()
+        .unwrap_or(0)
+}
 
-    if let Ok(path) = std::env::var("SYZYGY_PATH") {
-        if Path::new(&path).exists() {
-            init_global_syzygy(&path);
-        }
+pub fn max_pieces() -> u32 {
+    MAX_PIECES.load(Relaxed)
+}
+
+/// Uses $SYZYGY_PATH, or a `syzygy` folder found next to the engine's other files.
+pub fn auto_load() {
+    let path = std::env::var("SYZYGY_PATH").unwrap_or_else(|_| crate::find_resource("syzygy"));
+    if Path::new(&path).exists() {
+        init_global_syzygy(&path);
     }
+}
+
+/// Tablebase move for the current position, with its result (-1, 0, 1).
+pub fn root_move(board: &mut Board) -> Option<(crate::moves::Move, i32)> {
+    // Root probing is not thread safe: the library refuses it while any clone of
+    // the handle is alive, so borrow it here instead of cloning.
+    let lock = SYZYGY_TB.write().unwrap();
+    let tb = lock.as_ref()?;
+    if board.castling_rights != 0 || board.occupancy[2].count_ones() > max_pieces() {
+        return None;
+    }
+    let (from, to, promo, wdl) = probe_root(board, tb)?;
+    let m = crate::search::legal_moves(board).into_iter().find(|&m| {
+        let p = if crate::moves::is_promotion(m) { crate::moves::promotion_piece(m) as u8 } else { 0 };
+        crate::moves::from_sq(m) == from && crate::moves::to_sq(m) == to && p == promo
+    })?;
+    Some((m, wdl))
 }
 
 pub fn get_global_syzygy() -> Option<SyzygyTB> {
@@ -141,9 +174,9 @@ pub fn probe_root(board: &Board, tb: &SyzygyTB) -> Option<(u8, u8, u8, i32)> {
                     };
                     let wdl_score = match dtz_result.wdl {
                         WdlProbeResult::Win => 1,
-                        WdlProbeResult::CursedWin => 1,
+                        WdlProbeResult::CursedWin => 0,
                         WdlProbeResult::Loss => -1,
-                        WdlProbeResult::BlessedLoss => -1,
+                        WdlProbeResult::BlessedLoss => 0,
                         WdlProbeResult::Draw => 0,
                     };
                     Some((from, to, promo, wdl_score))
@@ -154,5 +187,41 @@ pub fn probe_root(board: &Board, tb: &SyzygyTB) -> Option<(u8, u8, u8, i32)> {
             }
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moves::format;
+
+    /// Plays both sides from tablebase probes alone; skipped without tables.
+    #[test]
+    fn root_probe_converts() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/syzygy");
+        if largest_table(dir) < 5 {
+            return;
+        }
+        init_global_syzygy(dir);
+        for (fen, expected) in [
+            ("8/8/8/3k4/8/8/1r6/K3Q3 w - - 0 1", 1),
+            ("8/8/8/3k4/8/8/3KBN2/8 w - - 0 1", 1),
+            ("8/8/3k4/8/3P4/3K4/8/8 b - - 0 1", 0),
+            ("8/5P2/8/8/8/2k5/8/K7 w - - 0 1", 1),
+        ] {
+            let mut b = Board::from_fen(fen).unwrap();
+            let (mut plies, mut sign) = (0, 1);
+            while let Some((m, wdl)) = root_move(&mut b) {
+                assert_eq!(wdl * sign, expected, "{fen} -> {} {}", b.to_fen(), format(m));
+                b.make_move(m);
+                sign = -sign;
+                plies += 1;
+                if b.halfmove_clock >= 100 || plies > 300 || b.occupancy[2].count_ones() == 2 {
+                    break;
+                }
+            }
+            let mated = b.in_check() && crate::search::legal_moves(&mut b).is_empty();
+            assert_eq!(mated, expected != 0, "{fen} ended at {}", b.to_fen());
+        }
     }
 }

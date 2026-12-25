@@ -39,10 +39,10 @@ static KING_ATTACKS: [Bitboard; 64] = precompute_king_attacks();
 
 // --- Initialization ---
 
+static INIT: std::sync::Once = std::sync::Once::new();
+
 pub fn init() {
-    unsafe {
-        // Prevent double initialization
-        if !BISHOP_ATTACKS_PTR.is_null() { return; }
+    INIT.call_once(|| unsafe {
 
         // Initialize Bishops
         // Note: We use ptr::addr_of_mut! to avoid creating intermediate references
@@ -66,7 +66,7 @@ pub fn init() {
             rook_attacks_slow
         );
         ROOK_ATTACKS_PTR = (*ptr::addr_of!(ROOK_ATTACKS_BUF)).as_ptr();
-    }
+    });
 }
 
 // --- Hot Path Attack Lookups (Optimized) ---
@@ -158,335 +158,207 @@ pub fn is_square_attacked(board: &Board, sq: Square, attacker_color: Color) -> b
 
 // --- Move Generation ---
 
+#[inline(always)]
+fn bits(mut bb: Bitboard) -> impl Iterator<Item = Square> {
+    std::iter::from_fn(move || {
+        if bb == 0 {
+            return None;
+        }
+        let sq = bb.trailing_zeros() as Square;
+        bb &= bb - 1;
+        Some(sq)
+    })
+}
+
 pub fn generate_pseudo_legal_moves(board: &Board, list: &mut MoveList) {
-    generate_pawn_moves(board, list);
-    generate_knight_moves(board, list);
-    generate_king_moves(board, list);
-    generate_sliding_moves(board, list);
+    generate_noisy(board, list);
+    generate_quiets(board, list);
 }
 
-pub fn generate_captures(board: &Board, list: &mut MoveList) {
-    generate_pawn_captures(board, list);
-    generate_knight_captures(board, list);
-    generate_king_captures(board, list);
-    generate_sliding_captures(board, list);
-}
-
-fn generate_sliding_moves(board: &Board, list: &mut MoveList) {
+/// Captures (including en passant and all capture-promotions) and queen promotions.
+pub fn generate_noisy(board: &Board, list: &mut MoveList) {
     let us = board.side_to_move;
     let occ = board.occupancy[2];
-    let our_pieces = board.occupancy[us as usize];
-    let their_pieces = board.occupancy[if us == Color::White { 1 } else { 0 }];
+    let theirs = board.occupancy[us.flip() as usize];
+    let pawns = board.pieces[PieceType::Pawn as usize][us as usize];
+    let (seventh, up) = if us == Color::White { (0x00FF_0000_0000_0000u64, 8i8) } else { (0xFF00u64, -8) };
 
-    let mut bishops = board.pieces[PieceType::Bishop as usize][us as usize]
-        | board.pieces[PieceType::Queen as usize][us as usize];
-    while bishops != 0 {
-        let from_sq = bishops.trailing_zeros() as Square;
-        let attacks = get_bishop_attacks(from_sq, occ) & !our_pieces;
-        add_sliding_moves(from_sq, attacks, their_pieces, list);
-        bishops &= bishops - 1;
-    }
-
-    let mut rooks = board.pieces[PieceType::Rook as usize][us as usize]
-        | board.pieces[PieceType::Queen as usize][us as usize];
-    while rooks != 0 {
-        let from_sq = rooks.trailing_zeros() as Square;
-        let attacks = get_rook_attacks(from_sq, occ) & !our_pieces;
-        add_sliding_moves(from_sq, attacks, their_pieces, list);
-        rooks &= rooks - 1;
-    }
-}
-
-fn generate_sliding_captures(board: &Board, list: &mut MoveList) {
-    let us = board.side_to_move;
-    let occ = board.occupancy[2];
-    let their_pieces = board.occupancy[if us == Color::White { 1 } else { 0 }];
-
-    let mut bishops = board.pieces[PieceType::Bishop as usize][us as usize]
-        | board.pieces[PieceType::Queen as usize][us as usize];
-    while bishops != 0 {
-        let from_sq = bishops.trailing_zeros() as Square;
-        let attacks = get_bishop_attacks(from_sq, occ) & their_pieces;
-        add_sliding_captures(from_sq, attacks, list);
-        bishops &= bishops - 1;
-    }
-
-    let mut rooks = board.pieces[PieceType::Rook as usize][us as usize]
-        | board.pieces[PieceType::Queen as usize][us as usize];
-    while rooks != 0 {
-        let from_sq = rooks.trailing_zeros() as Square;
-        let attacks = get_rook_attacks(from_sq, occ) & their_pieces;
-        add_sliding_captures(from_sq, attacks, list);
-        rooks &= rooks - 1;
-    }
-}
-
-fn add_sliding_moves(
-    from_sq: Square,
-    moves: Bitboard,
-    their_pieces: Bitboard,
-    list: &mut MoveList,
-) {
-    let mut captures = moves & their_pieces;
-    while captures != 0 {
-        let to_sq = captures.trailing_zeros() as Square;
-        list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-        captures &= captures - 1;
-    }
-    
-    let mut quiets = moves & !their_pieces;
-    while quiets != 0 {
-        let to_sq = quiets.trailing_zeros() as Square;
-        list.push(moves::new(from_sq, to_sq, moves::QUIET_MOVE_FLAG));
-        quiets &= quiets - 1;
-    }
-}
-
-fn add_sliding_captures(from_sq: Square, mut captures: Bitboard, list: &mut MoveList) {
-    while captures != 0 {
-        let to_sq = captures.trailing_zeros() as Square;
-        list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-        captures &= captures - 1;
-    }
-}
-
-fn generate_pawn_moves(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let them = if us == Color::White { Color::Black } else { Color::White };
-  let our_pawns = board.pieces[PieceType::Pawn as usize][us as usize];
-  let their_pieces = board.occupancy[them as usize];
-  let all_pieces = board.occupancy[2];
-
-  let (up, rank_start, rank_promo) = if us == Color::White {
-    (8i8, 0xFF00u64, 0xFF000000000000u64)
-  } else {
-    (-8i8, 0xFF000000000000u64, 0xFF00u64)
-  };
-
-  let mut pawns = our_pawns;
-  while pawns != 0 {
-    let from_sq = pawns.trailing_zeros() as Square;
-    let from_bb = 1 << from_sq;
-
-    // Single push
-    let to_sq_i8 = from_sq as i8 + up;
-    if to_sq_i8 >= 0 && to_sq_i8 < 64 {
-      let to_sq = to_sq_i8 as Square;
-      if (1 << to_sq) & all_pieces == 0 {
-        if (from_bb & rank_promo) != 0 {
-          list.push(moves::new(from_sq, to_sq, moves::QUEEN_PROMOTION_FLAG));
-          list.push(moves::new(from_sq, to_sq, moves::ROOK_PROMOTION_FLAG));
-          list.push(moves::new(from_sq, to_sq, moves::BISHOP_PROMOTION_FLAG));
-          list.push(moves::new(from_sq, to_sq, moves::KNIGHT_PROMOTION_FLAG));
-        } else {
-          list.push(moves::new(from_sq, to_sq, moves::QUIET_MOVE_FLAG));
-        }
-
-        // Double push
-        if (from_bb & rank_start) != 0 {
-          let to_sq_double_i8 = from_sq as i8 + 2 * up;
-          if to_sq_double_i8 >= 0 && to_sq_double_i8 < 64 {
-            let to_sq_double = to_sq_double_i8 as Square;
-            if (1 << to_sq_double) & all_pieces == 0 {
-              list.push(moves::new(
-                from_sq,
-                to_sq_double,
-                moves::DOUBLE_PAWN_PUSH_FLAG,
-              ));
+    for from in bits(pawns) {
+        let attacks = pawn_attacks(us, from);
+        if seventh >> from & 1 != 0 {
+            for to in bits(attacks & theirs) {
+                list.push(moves::new(from, to, moves::QUEEN_PROMOTION_CAPTURE_FLAG));
+                list.push(moves::new(from, to, moves::KNIGHT_PROMOTION_CAPTURE_FLAG));
+                list.push(moves::new(from, to, moves::ROOK_PROMOTION_CAPTURE_FLAG));
+                list.push(moves::new(from, to, moves::BISHOP_PROMOTION_CAPTURE_FLAG));
             }
-          }
+            let to = (from as i8 + up) as Square;
+            if occ >> to & 1 == 0 {
+                list.push(moves::new(from, to, moves::QUEEN_PROMOTION_FLAG));
+            }
+        } else {
+            for to in bits(attacks & theirs) {
+                list.push(moves::new(from, to, moves::CAPTURE_FLAG));
+            }
+            if let Some(ep) = board.en_passant {
+                if attacks >> ep & 1 != 0 {
+                    list.push(moves::new(from, ep, moves::EN_PASSANT_CAPTURE_FLAG));
+                }
+            }
         }
-      }
     }
-
-    // Captures
-    let mut attacks = PAWN_ATTACKS[us as usize][from_sq as usize] & their_pieces;
-    while attacks != 0 {
-      let to_sq = attacks.trailing_zeros() as Square;
-      if (from_bb & rank_promo) != 0 {
-        list.push(moves::new(from_sq, to_sq, moves::QUEEN_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::ROOK_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::BISHOP_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::KNIGHT_PROMOTION_CAPTURE_FLAG));
-      } else {
-        list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-      }
-      attacks &= attacks - 1;
-    }
-
-    // En passant
-    if let Some(ep_sq) = board.en_passant {
-      if PAWN_ATTACKS[us as usize][from_sq as usize] & (1 << ep_sq) != 0 {
-        list.push(moves::new(from_sq, ep_sq, moves::EN_PASSANT_CAPTURE_FLAG));
-      }
-    }
-
-    pawns &= pawns - 1;
-  }
+    generate_piece_moves(board, theirs, moves::CAPTURE_FLAG, list);
 }
 
-fn generate_knight_moves(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let our_pieces = board.occupancy[us as usize];
-  let their_pieces = board.occupancy[if us == Color::White { 1 } else { 0 }];
-  let mut knights = board.pieces[PieceType::Knight as usize][us as usize];
+/// Everything `generate_noisy` leaves out.
+pub fn generate_quiets(board: &Board, list: &mut MoveList) {
+    let us = board.side_to_move;
+    let empty = !board.occupancy[2];
+    let pawns = board.pieces[PieceType::Pawn as usize][us as usize];
+    let white = us == Color::White;
+    let shift = |bb: u64, n: u32| if white { bb << n } else { bb >> n };
+    let back = |to: Square, n: u8| if white { to - n } else { to + n };
+    let (last, third) = if white { (0xFF00_0000_0000_0000u64, 0xFF_0000u64) } else { (0xFFu64, 0xFF00_0000_0000u64) };
 
-  while knights != 0 {
-    let from_sq = knights.trailing_zeros() as Square;
-    let attacks = KNIGHT_ATTACKS[from_sq as usize];
-
-    let mut quiet_moves = attacks & !our_pieces & !their_pieces;
-    while quiet_moves != 0 {
-      let to_sq = quiet_moves.trailing_zeros() as Square;
-      list.push(moves::new(from_sq, to_sq, moves::QUIET_MOVE_FLAG));
-      quiet_moves &= quiet_moves - 1;
+    let push = shift(pawns, 8) & empty;
+    for to in bits(push & last) {
+        for flag in [moves::KNIGHT_PROMOTION_FLAG, moves::ROOK_PROMOTION_FLAG, moves::BISHOP_PROMOTION_FLAG] {
+            list.push(moves::new(back(to, 8), to, flag));
+        }
+    }
+    for to in bits(push & !last) {
+        list.push(moves::new(back(to, 8), to, moves::QUIET_MOVE_FLAG));
+    }
+    for to in bits(shift(push & third, 8) & empty) {
+        list.push(moves::new(back(to, 16), to, moves::DOUBLE_PAWN_PUSH_FLAG));
     }
 
-    let mut captures = attacks & their_pieces;
-    while captures != 0 {
-      let to_sq = captures.trailing_zeros() as Square;
-      list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-      captures &= captures - 1;
-    }
+    generate_piece_moves(board, empty, moves::QUIET_MOVE_FLAG, list);
 
-    knights &= knights - 1;
-  }
+    let rights = if white { board.castling_rights & 3 } else { board.castling_rights >> 2 };
+    if rights != 0 {
+        for flag in [moves::KING_CASTLE_FLAG, moves::QUEEN_CASTLE_FLAG] {
+            if can_castle(board, flag) {
+                let k = board.king_sq[us as usize];
+                let to = if flag == moves::KING_CASTLE_FLAG { k + 2 } else { k - 2 };
+                list.push(moves::new(k, to, flag));
+            }
+        }
+    }
 }
 
-fn generate_king_moves(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let them = if us == Color::White { Color::Black } else { Color::White };
-  let our_pieces = board.occupancy[us as usize];
-  let all_pieces = board.occupancy[2];
+#[inline(always)]
+fn piece_attacks(pt: PieceType, sq: Square, occ: Bitboard) -> Bitboard {
+    match pt {
+        PieceType::Knight => knight_attacks(sq),
+        PieceType::Bishop => get_bishop_attacks(sq, occ),
+        PieceType::Rook => get_rook_attacks(sq, occ),
+        PieceType::Queen => get_bishop_attacks(sq, occ) | get_rook_attacks(sq, occ),
+        PieceType::King => king_attacks(sq),
+        PieceType::Pawn => 0,
+    }
+}
 
-  let king_sq = board.pieces[PieceType::King as usize][us as usize].trailing_zeros() as Square;
+#[inline(always)]
+fn generate_piece_moves(board: &Board, targets: Bitboard, flag: u16, list: &mut MoveList) {
+    let us = board.side_to_move as usize;
+    let occ = board.occupancy[2];
+    for pt in [PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::King] {
+        for from in bits(board.pieces[pt as usize][us]) {
+            for to in bits(piece_attacks(pt, from, occ) & targets) {
+                list.push(moves::new(from, to, flag));
+            }
+        }
+    }
+}
 
-  // Normal king moves
-  let mut attacks = KING_ATTACKS[king_sq as usize] & !our_pieces;
-  while attacks != 0 {
-    let to_sq = attacks.trailing_zeros() as Square;
-    let flag = if (1 << to_sq) & board.occupancy[them as usize] != 0 {
-      moves::CAPTURE_FLAG
+/// Rights, empty path, and no attacked square on the king's way.
+fn can_castle(board: &Board, flag: u16) -> bool {
+    let us = board.side_to_move;
+    let them = us.flip();
+    let base: Square = if us == Color::White { 0 } else { 56 };
+    let king_side = flag == moves::KING_CASTLE_FLAG;
+    let right = (if king_side { 1 } else { 2 }) << (2 * us as u8);
+    let path: u64 = if king_side { 0x60 } else { 0x0E };
+    let step = if king_side { [5, 6] } else { [3, 2] };
+    board.castling_rights & right != 0
+        && board.occupancy[2] & (path << base) == 0
+        && !is_square_attacked(board, base + 4, them)
+        && !is_square_attacked(board, base + step[0], them)
+        && !is_square_attacked(board, base + step[1], them)
+}
+
+/// Whether `generate_pseudo_legal_moves` would produce `m`. Used to vet moves
+/// that come from the transposition table.
+pub fn is_pseudo_legal(board: &Board, m: moves::Move) -> bool {
+    let (from, to, flag) = (moves::from_sq(m), moves::to_sq(m), moves::flag(m));
+    let us = board.side_to_move;
+    let them = us.flip();
+    let occ = board.occupancy[2];
+    if m == 0 || board.occupancy[us as usize] >> from & 1 == 0 {
+        return false;
+    }
+    let hits_theirs = board.occupancy[them as usize] >> to & 1 != 0;
+    let empty = occ >> to & 1 == 0;
+    let pt = board.piece_type_on_unchecked(from);
+
+    if pt == PieceType::Pawn {
+        let up = if us == Color::White { 8i8 } else { -8 };
+        let last_rank = if us == Color::White { 7 } else { 0 };
+        if moves::is_promotion(m) != (to / 8 == last_rank) {
+            return false;
+        }
+        let ahead = (from as i8 + up) as Square;
+        let attacks = pawn_attacks(us, from) >> to & 1 != 0;
+        return match flag {
+            moves::EN_PASSANT_CAPTURE_FLAG => attacks && board.en_passant == Some(to),
+            moves::DOUBLE_PAWN_PUSH_FLAG => {
+                from / 8 == (if us == Color::White { 1 } else { 6 })
+                    && to as i8 == from as i8 + 2 * up
+                    && empty
+                    && occ >> ahead & 1 == 0
+            }
+            _ if moves::is_capture(m) => attacks && hits_theirs,
+            moves::KING_CASTLE_FLAG | moves::QUEEN_CASTLE_FLAG => false,
+            _ => to == ahead && empty,
+        };
+    }
+    match flag {
+        moves::QUIET_MOVE_FLAG => empty && piece_attacks(pt, from, occ) >> to & 1 != 0,
+        moves::CAPTURE_FLAG => hits_theirs && piece_attacks(pt, from, occ) >> to & 1 != 0,
+        moves::KING_CASTLE_FLAG => pt == PieceType::King && to == from + 2 && can_castle(board, flag),
+        moves::QUEEN_CASTLE_FLAG => pt == PieceType::King && to + 2 == from && can_castle(board, flag),
+        _ => false,
+    }
+}
+
+/// Every square attacked by pawns of color `c`.
+#[inline(always)]
+pub fn pawn_attack_span(board: &Board, c: Color) -> Bitboard {
+    const NOT_A: u64 = 0xFEFE_FEFE_FEFE_FEFE;
+    const NOT_H: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let p = board.pieces[PieceType::Pawn as usize][c as usize];
+    if c == Color::White {
+        (p & NOT_A) << 7 | (p & NOT_H) << 9
     } else {
-      moves::QUIET_MOVE_FLAG
+        (p & NOT_A) >> 9 | (p & NOT_H) >> 7
+    }
+}
+
+/// Whether the piece on `m`'s destination would attack the enemy king.
+/// Discovered checks are deliberately not detected; this feeds heuristics only.
+#[inline(always)]
+pub fn gives_direct_check(board: &Board, m: moves::Move) -> bool {
+    let us = board.side_to_move;
+    let k = board.king_sq[us.flip() as usize];
+    let (from, to) = (moves::from_sq(m), moves::to_sq(m));
+    let pt = if moves::is_promotion(m) { moves::promotion_piece(m) } else { board.piece_type_on_unchecked(from) };
+    let attacks = match pt {
+        PieceType::Pawn => pawn_attacks(us, to),
+        PieceType::King => 0,
+        _ => piece_attacks(pt, to, board.occupancy[2] ^ (1 << from)),
     };
-    list.push(moves::new(king_sq, to_sq, flag));
-    attacks &= attacks - 1;
-  }
-
-  // Castling
-  if is_square_attacked(board, king_sq, them) {
-    return;
-  }
-
-  if us == Color::White {
-    // Kingside
-    if (board.castling_rights & 0b0001) != 0 
-       && (all_pieces & 0x60) == 0  // f1 g1
-       && !is_square_attacked(board,5, them)  
-       && !is_square_attacked(board,6, them)  
-    {
-        list.push(moves::new(4, 6, moves::KING_CASTLE_FLAG));
-    }
-    // Queenside
-    if (board.castling_rights & 0b0010) != 0 
-       && (all_pieces & 0xE) == 0  // d1 c1 b1
-       && !is_square_attacked(board, 3, them)  
-       && !is_square_attacked(board, 2, them)  
-    {
-        list.push(moves::new(4, 2, moves::QUEEN_CASTLE_FLAG));
-    }
-  } else {
-    // Black kingside
-    if (board.castling_rights & 0b0100) != 0 
-       && (all_pieces & 0x6000000000000000) == 0
-       && !is_square_attacked(board, 61, them) 
-       && !is_square_attacked(board, 62, them)
-    {
-        list.push(moves::new(60, 62, moves::KING_CASTLE_FLAG));
-    }
-    // Black queenside
-    if (board.castling_rights & 0b1000) != 0 
-       && (all_pieces & 0xE00000000000000) == 0
-       && !is_square_attacked(board, 59, them) 
-       && !is_square_attacked(board, 58, them)
-    {
-        list.push(moves::new(60, 58, moves::QUEEN_CASTLE_FLAG));
-    }
-  }
-}
-
-fn generate_pawn_captures(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let them = if us == Color::White { Color::Black } else { Color::White };
-  let our_pawns = board.pieces[PieceType::Pawn as usize][us as usize];
-  let their_pieces = board.occupancy[them as usize];
-
-  let rank_promo = if us == Color::White {
-     0xFF000000000000u64
-  } else {
-    0xFF00u64
-  };
-
-  let mut pawns = our_pawns;
-  while pawns != 0 {
-    let from_sq = pawns.trailing_zeros() as Square;
-    let from_bb = 1 << from_sq;
-
-    let mut attacks = PAWN_ATTACKS[us as usize][from_sq as usize] & their_pieces;
-    while attacks != 0 {
-      let to_sq = attacks.trailing_zeros() as Square;
-      if (from_bb & rank_promo) !=0 {
-        list.push(moves::new(from_sq, to_sq, moves::QUEEN_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::ROOK_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::BISHOP_PROMOTION_CAPTURE_FLAG));
-        list.push(moves::new(from_sq, to_sq, moves::KNIGHT_PROMOTION_CAPTURE_FLAG));
-      } else {
-        list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-      }
-      attacks &= attacks - 1;
-    }
-
-    if let Some(ep_sq) = board.en_passant {
-      if PAWN_ATTACKS[us as usize][from_sq as usize] & (1 << ep_sq) != 0 {
-        list.push(moves::new(from_sq, ep_sq, moves::EN_PASSANT_CAPTURE_FLAG));
-      }
-    }
-
-    pawns &= pawns - 1;
-  }
-}
-
-fn generate_knight_captures(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let their_pieces = board.occupancy[if us == Color::White { 1 } else { 0 }];
-  let mut knights = board.pieces[PieceType::Knight as usize][us as usize];
-
-  while knights != 0 {
-    let from_sq = knights.trailing_zeros() as Square;
-    let attacks = KNIGHT_ATTACKS[from_sq as usize];
-    let mut captures = attacks & their_pieces;
-    
-    while captures != 0 {
-      let to_sq = captures.trailing_zeros() as Square;
-      list.push(moves::new(from_sq, to_sq, moves::CAPTURE_FLAG));
-      captures &= captures - 1;
-    }
-    knights &= knights - 1;
-  }
-}
-
-fn generate_king_captures(board: &Board, list: &mut MoveList) {
-  let us = board.side_to_move;
-  let their_pieces = board.occupancy[if us == Color::White { 1 } else { 0 }];
-  let king_sq = board.pieces[PieceType::King as usize][us as usize].trailing_zeros() as Square;
-
-  let mut attacks = KING_ATTACKS[king_sq as usize] & their_pieces;
-  while attacks != 0 {
-    let to_sq = attacks.trailing_zeros() as Square;
-    list.push(moves::new(king_sq, to_sq, moves::CAPTURE_FLAG));
-    attacks &= attacks - 1;
-  }
+    attacks >> k & 1 != 0
 }
 
 // --- Initialization Helpers ---

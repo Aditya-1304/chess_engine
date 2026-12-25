@@ -81,11 +81,22 @@ const KING_TABLE: [i32; 64] = [
      20, 30, 10,  0,  0, 10, 30, 20
 ];
 
-pub fn evaluate(board: &Board) -> i32 {
+/// Static evaluation from the side to move's point of view. Falls back to
+/// material and piece-square tables when no network is loaded.
+pub fn evaluate(board: &mut Board) -> i32 {
   if nnue::is_enabled() {
-    return nnue::evaluate(board);
+    // The network is less reliable at converting; favour keeping material on.
+    let count = |pt: PieceType| board.pieces[pt as usize].iter().map(|b| b.count_ones() as i32).sum::<i32>();
+    let material = 2 * count(PieceType::Pawn)
+      + 8 * (count(PieceType::Knight) + count(PieceType::Bishop))
+      + 13 * count(PieceType::Rook)
+      + 25 * count(PieceType::Queen);
+    return (nnue::evaluate(board) * (720 + 2 * material) / 1024).clamp(-29000, 29000);
   }
+  evaluate_classical(board)
+}
 
+fn evaluate_classical(board: &Board) -> i32 {
   let mut score = 0;
 
   for pt in 0..6 {
@@ -151,24 +162,24 @@ mod tests {
   #[test]
   fn test_eval_startpos() {
     let board = Board::default();
-    assert_eq!(evaluate(&board), 0);
+    assert_eq!(evaluate_classical(&board), 0);
   }
 
   #[test]
   fn test_eval_material_imbalance() {
     let board = Board::from_fen("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1").unwrap();
-    let score = evaluate(&board);
+    let score = evaluate_classical(&board);
     assert!(score > 0, "White should be winning with extra pawn");
-    assert_eq!(score, 100 + 25);
+    assert_eq!(score, 100 + PAWN_TABLE[28]);
   }
 
   #[test]
   fn test_eval_symmetry() {
     let board_w = Board::from_fen("7k/8/8/8/8/8/8/N6K w - - 0 1").unwrap();
-    let score_w = evaluate(&board_w);
+    let score_w = evaluate_classical(&board_w);
 
     let board_b = Board::from_fen("n6k/8/8/8/8/8/8/7K b - - 0 1").unwrap();
-    let score_b = evaluate(&board_b);
+    let score_b = evaluate_classical(&board_b);
 
     assert_eq!(score_w, score_b);
   }

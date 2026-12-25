@@ -8,6 +8,13 @@ pub enum Color {
   Black,
 }
 
+impl Color {
+  #[inline(always)]
+  pub fn flip(self) -> Color {
+    if self == Color::White { Color::Black } else { Color::White }
+  }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
 pub struct Accumulator {
@@ -17,12 +24,6 @@ pub struct Accumulator {
 impl Default for Accumulator {
   fn default() -> Self {
       Accumulator { values: [0; 256] }
-  }
-}
-
-impl Accumulator {
-  pub fn copy_from_slice(&mut self, src: &[i16]) {
-    self.values.copy_from_slice(&src[0..256]);
   }
 }
 

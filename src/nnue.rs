@@ -1,1019 +1,551 @@
+//! HalfKP 256x2-32-32-1 NNUE (Stockfish 12/13 architecture).
+//!
+//! Accumulators live on a stack that mirrors make/unmake. `make_move` only
+//! records which features changed; the actual vector work is done lazily when a
+//! node is evaluated, so nodes that are pruned or cut off by the TT never pay
+//! for it and unmaking a move is free. King moves are handled by a per-king-square
+//! cache of accumulators that is updated by difference instead of from scratch.
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read};
 use std::sync::OnceLock;
-use std::mem::MaybeUninit;
 
 use crate::board::Board;
 use crate::types::{Accumulator, Color, PieceType, Square};
 
-static mut NETWORK_PTR: *const Network = std::ptr::null();
-static mut CACHED_USE_AVX2: bool = false;
-static mut CACHED_NNUE_ENABLED: bool = false;
-
-// HalfKP: 64 king squares * (64 squares * 10 piece types + 1) = 64 * 641 = 41024
-const INPUT_SIZE: usize = 41024;
+const KING_BUCKET_SIZE: usize = 641;
+const INPUT_SIZE: usize = 64 * KING_BUCKET_SIZE;
 const HALF_DIMENSIONS: usize = 256;
+const L1_INPUTS: usize = 2 * HALF_DIMENSIONS;
 const L2_SIZE: usize = 32;
 const L3_SIZE: usize = 32;
 const FV_SCALE: i32 = 16;
 const WEIGHT_SCALE_BITS: i32 = 6;
+const FILE_VERSION: u32 = 0x7AF3_2F16;
 
-const PS_W_PAWN: usize = 0;
-const PS_B_PAWN: usize = 1 * 64;
-const PS_W_KNIGHT: usize = 2 * 64;
-const PS_B_KNIGHT: usize = 3 * 64;
-const PS_W_BISHOP: usize = 4 * 64;
-const PS_B_BISHOP: usize = 5 * 64;
-const PS_W_ROOK: usize = 6 * 64;
-const PS_B_ROOK: usize = 7 * 64;
-const PS_W_QUEEN: usize = 8 * 64;
-const PS_B_QUEEN: usize = 9 * 64;
-const PS_END: usize = 10 * 64;
-
-const KING_BUCKET_SIZE: usize = PS_END + 1;
-
-pub static NETWORK: OnceLock<Network> = OnceLock::new();
+/// Marks an unused slot in `Dirty`.
+const NO_PIECE: u8 = 0xFF;
 
 #[repr(C, align(64))]
+struct Aligned<T>(T);
+
 pub struct Network {
-    pub ft_biases: Vec<i16>,        // HALF_DIMENSIONS
-    pub ft_weights: Vec<i16>,       // INPUT_SIZE * HALF_DIMENSIONS
-    pub l1_biases: Vec<i32>,        // L2_SIZE
-    pub l1_weights: Vec<i8>,        // 512 * L2_SIZE
-    pub l2_biases: Vec<i32>,        // L3_SIZE
-    pub l2_weights: Vec<i8>,        // L2_SIZE * L3_SIZE
-    pub l3_bias: i32,               // 1
-    pub l3_weights: Vec<i8>,        // L3_SIZE
+    ft_biases: Aligned<[i16; HALF_DIMENSIONS]>,
+    ft_weights: [[i16; HALF_DIMENSIONS]; INPUT_SIZE],
+    /// Weights are stored per group of 4 inputs: `[input / 4][output * 4 + input % 4]`,
+    /// which lets inference skip input groups that are entirely zero.
+    l1_weights: Aligned<[[i8; L2_SIZE * 4]; L1_INPUTS / 4]>,
+    l2_weights: Aligned<[[i8; L3_SIZE * 4]; L2_SIZE / 4]>,
+    l3_weights: Aligned<[i8; L3_SIZE]>,
+    l1_biases: Aligned<[i32; L2_SIZE]>,
+    l2_biases: Aligned<[i32; L3_SIZE]>,
+    l3_bias: i32,
 }
 
+pub static NETWORK: OnceLock<Box<Network>> = OnceLock::new();
+
 impl Network {
-    pub fn load(path: &str) -> io::Result<Self> {
-        let f = File::open(path)?;
-        let mut reader = BufReader::new(f);
+    pub fn load(path: &str) -> io::Result<Box<Self>> {
+        let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+        let mut r = BufReader::new(File::open(path)?);
 
-        let metadata = std::fs::metadata(path)?;
-        let file_len = metadata.len() as usize;
+        if read_u32(&mut r)? != FILE_VERSION {
+            return Err(bad("unsupported NNUE file version"));
+        }
+        let _hash = read_u32(&mut r)?;
+        let desc_len = read_u32(&mut r)? as usize;
+        if desc_len > 4096 {
+            return Err(bad("corrupt NNUE header"));
+        }
+        read_bytes(&mut r, desc_len)?;
+        let _ft_hash = read_u32(&mut r)?;
 
-        let mut version = [0u8; 4];
-        reader.read_exact(&mut version)?;
-        let version_num = u32::from_le_bytes(version);
-        println!("info string NNUE version: 0x{:08X}", version_num);
+        // SAFETY: every field is a plain integer array, for which zero is valid.
+        let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
 
-        let mut hash = [0u8; 4];
-        reader.read_exact(&mut hash)?;
-        let hash_num = u32::from_le_bytes(hash);
-        println!("info string NNUE hash: 0x{:08X}", hash_num);
-
-        let mut desc_size_buf = [0u8; 4];
-        reader.read_exact(&mut desc_size_buf)?;
-        let desc_size = u32::from_le_bytes(desc_size_buf) as usize;
-        
-        let mut desc = vec![0u8; desc_size];
-        reader.read_exact(&mut desc)?;
-        let desc_str = String::from_utf8_lossy(&desc);
-        println!("info string NNUE arch: {}", desc_str.trim_end_matches('\0'));
-
-        let mut ft_hash = [0u8; 4];
-        reader.read_exact(&mut ft_hash)?;
-        println!("info string FT hash: 0x{:08X}", u32::from_le_bytes(ft_hash));
-
-        let ft_biases = read_i16_vec(&mut reader, HALF_DIMENSIONS)?;
-        println!("info string FT biases[0..8]: {:?}", &ft_biases[0..8]);
-
-        let ft_weights = read_i16_vec(&mut reader, INPUT_SIZE * HALF_DIMENSIONS)?;
-        println!("info string FT weights: {} values loaded", ft_weights.len());
-
-        let mut net_hash = [0u8; 4];
-        reader.read_exact(&mut net_hash)?;
-        println!("info string Network hash: 0x{:08X}", u32::from_le_bytes(net_hash));
-
-        let l1_biases = read_i32_vec(&mut reader, L2_SIZE)?;
-        println!("info string L1 biases[0..8]: {:?}", &l1_biases[0..8.min(L2_SIZE)]);
-
-        let l1_weights_raw = read_i8_vec(&mut reader, 512 * L2_SIZE)?;
-        println!("info string L1 weights: {} values", l1_weights_raw.len());
-
-        let l2_biases = read_i32_vec(&mut reader, L3_SIZE)?;
-        let l2_weights_raw = read_i8_vec(&mut reader, L2_SIZE * L3_SIZE)?;
-
-        let l3_bias = read_i32_vec(&mut reader, 1)?[0];
-        let l3_weights = read_i8_vec(&mut reader, L3_SIZE)?;
-        
-        println!("info string L3 bias: {}", l3_bias);
-        println!("info string L3 weights[0..8]: {:?}", &l3_weights[0..8.min(L3_SIZE)]);
-
-        let pos = reader.stream_position()? as usize;
-        println!("info string Read {} of {} bytes", pos, file_len);
-
-        Ok(Self {
-            ft_biases,
-            ft_weights,
-            l1_biases,
-            l1_weights: l1_weights_raw,
-            l2_biases,
-            l2_weights: l2_weights_raw,
-            l3_bias,
-            l3_weights,
-        })
+        read_i16s(&mut r, &mut net.ft_biases.0)?;
+        for row in net.ft_weights.iter_mut() {
+            read_i16s(&mut r, row)?;
+        }
+        let _net_hash = read_u32(&mut r)?;
+        read_i32s(&mut r, &mut net.l1_biases.0)?;
+        let raw = read_bytes(&mut r, L1_INPUTS * L2_SIZE)?;
+        for out in 0..L2_SIZE {
+            for inp in 0..L1_INPUTS {
+                net.l1_weights.0[inp / 4][out * 4 + inp % 4] = raw[out * L1_INPUTS + inp] as i8;
+            }
+        }
+        read_i32s(&mut r, &mut net.l2_biases.0)?;
+        let raw = read_bytes(&mut r, L2_SIZE * L3_SIZE)?;
+        for out in 0..L3_SIZE {
+            for inp in 0..L2_SIZE {
+                net.l2_weights.0[inp / 4][out * 4 + inp % 4] = raw[out * L2_SIZE + inp] as i8;
+            }
+        }
+        let mut bias = [0i32; 1];
+        read_i32s(&mut r, &mut bias)?;
+        net.l3_bias = bias[0];
+        let raw = read_bytes(&mut r, L3_SIZE)?;
+        for (w, b) in net.l3_weights.0.iter_mut().zip(raw) {
+            *w = b as i8;
+        }
+        if r.read(&mut [0u8; 1])? != 0 {
+            return Err(bad("trailing data: not a HalfKP 256x2-32-32 network"));
+        }
+        Ok(net)
     }
+}
+
+#[inline(always)]
+fn network() -> &'static Network {
+    NETWORK.get().expect("NNUE network not loaded")
 }
 
 #[inline(always)]
 pub fn is_enabled() -> bool {
-    unsafe { CACHED_NNUE_ENABLED }
+    NETWORK.get().is_some()
 }
 
-pub fn init_cpu_features() {
-    if let Some(net) = NETWORK.get() {
-        unsafe {
-            NETWORK_PTR = net as *const Network;
-            CACHED_NNUE_ENABLED = true;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            unsafe { CACHED_USE_AVX2 = true }
-        }
-    }
-}
-
+/// Feature index from `perspective`'s point of view. Kings are not features.
+/// This architecture rotates the board by 180 degrees for black.
 #[inline(always)]
-unsafe fn get_network() -> &'static Network {
-    unsafe {
-        &*NETWORK_PTR
-    }
+pub fn make_index(
+    perspective: Color,
+    king_sq: Square,
+    sq: Square,
+    pt: PieceType,
+    piece_color: Color,
+) -> usize {
+    debug_assert!(pt != PieceType::King);
+    let flip = if perspective == Color::White { 0 } else { 63 };
+    let theirs = (piece_color != perspective) as usize;
+    (king_sq ^ flip) as usize * KING_BUCKET_SIZE
+        + 1
+        + (2 * pt as usize + theirs) * 64
+        + (sq ^ flip) as usize
 }
 
-#[inline(always)]
-fn use_avx2() -> bool {
-    unsafe { CACHED_USE_AVX2 }
+/// Feature changes made by one move, with pieces encoded as `color * 6 + type`.
+/// Because kings are not features a move adds at most one and removes at most two.
+#[derive(Clone, Copy)]
+pub struct Dirty {
+    pub add: (u8, Square),
+    pub sub: [(u8, Square); 2],
+    /// Bit per color: that side's king moved, so its perspective needs a refresh.
+    pub king_moved: u8,
 }
 
-/// Get the piece-square index base for HalfKP
-#[inline]
-fn ps_index(pt: PieceType, color: Color) -> usize {
-    match (pt, color) {
-        (PieceType::Pawn, Color::White) => PS_W_PAWN,
-        (PieceType::Pawn, Color::Black) => PS_B_PAWN,
-        (PieceType::Knight, Color::White) => PS_W_KNIGHT,
-        (PieceType::Knight, Color::Black) => PS_B_KNIGHT,
-        (PieceType::Bishop, Color::White) => PS_W_BISHOP,
-        (PieceType::Bishop, Color::Black) => PS_B_BISHOP,
-        (PieceType::Rook, Color::White) => PS_W_ROOK,
-        (PieceType::Rook, Color::Black) => PS_B_ROOK,
-        (PieceType::Queen, Color::White) => PS_W_QUEEN,
-        (PieceType::Queen, Color::Black) => PS_B_QUEEN,
-        (PieceType::King, _) => usize::MAX, // Kings are not features
-    }
-}
-
-/// Orient a square for the given perspective
-/// White perspective: square as-is
-/// Black perspective: rotate 180 degrees (sq ^ 63)
-#[inline]
-fn orient(perspective: Color, sq: Square) -> usize {
-    if perspective == Color::White {
-        sq as usize
-    } else {
-        (sq ^ 63) as usize
-    }
-}
-
-/// Calculate HalfKP feature index
-/// Index formula = 1 + orient(ksq) * PS_END + ps_index(piece) + orient(sq)
-/// The +1 is for BONA_PIECE_ZERO at index 0
-pub fn make_index(perspective: Color, king_sq: Square, piece_sq: Square, pt: PieceType, piece_color: Color) -> usize {
-    if pt == PieceType::King {
-        return usize::MAX;
-    }
-    
-    let o_ksq = orient(perspective, king_sq);
-    let o_psq = orient(perspective, piece_sq);
-    
-    let o_pc = if perspective == Color::White {
-        piece_color
-    } else {
-        if piece_color == Color::White { Color::Black } else { Color::White }
+impl Dirty {
+    pub const NONE: Dirty = Dirty {
+        add: (NO_PIECE, 0),
+        sub: [(NO_PIECE, 0); 2],
+        king_moved: 0,
     };
-    
-    let p_idx = ps_index(pt, o_pc);
-    if p_idx == usize::MAX {
-        return usize::MAX;
-    }
-    
-    // Final index = 1 (skip BONA_PIECE_ZERO) + king_sq * 640 + piece_index
-    o_ksq * KING_BUCKET_SIZE + 1 + p_idx + o_psq
 }
 
-/// Backwards compatibility for make_index
-#[inline]
-pub fn halfkp_index(king_sq: Square, piece_sq: Square, pt: PieceType, piece_color: Color, perspective: Color) -> usize {
-    make_index(perspective, king_sq, piece_sq, pt, piece_color)
+#[derive(Clone)]
+struct Entry {
+    acc: [Accumulator; 2],
+    computed: [bool; 2],
+    dirty: Dirty,
 }
 
-/// Add weights for a feature to accumulator
-#[inline]
-fn add_weights(acc: &mut Accumulator, index: usize, weights: &[i16]) {
-    if index == usize::MAX || index >= INPUT_SIZE {
-        return;
+impl Entry {
+    fn new() -> Self {
+        Entry { acc: [Accumulator::default(); 2], computed: [false; 2], dirty: Dirty::NONE }
     }
-    let offset = index * HALF_DIMENSIONS;
-    
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_avx2() {
-            unsafe { add_weights_avx2(acc, &weights[offset..offset + HALF_DIMENSIONS]); }
-            return;
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    acc: Accumulator,
+    pieces: [[u64; 2]; 5],
+    valid: bool,
+}
+
+#[derive(Clone)]
+pub struct NnueState {
+    stack: Vec<Entry>,
+    top: usize,
+    cache: Vec<CacheEntry>, // [perspective * 64 + king square]
+}
+
+impl NnueState {
+    pub fn new() -> Self {
+        NnueState { stack: vec![Entry::new()], top: 0, cache: Vec::new() }
+    }
+
+    /// Forget all history; the current position will be refreshed on demand.
+    pub fn reset(&mut self) {
+        self.top = 0;
+        self.stack[0].computed = [false; 2];
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, dirty: Dirty) {
+        self.top += 1;
+        if self.top == self.stack.len() {
+            self.stack.push(Entry::new());
         }
-    }
-    
-    for i in 0..HALF_DIMENSIONS {
-        acc.values[i] = acc.values[i].saturating_add(weights[offset + i]);
-    }
-}
-
-/// Subtract weights for a feature from accumulator
-#[inline]
-fn sub_weights(acc: &mut Accumulator, index: usize, weights: &[i16]) {
-    if index == usize::MAX || index >= INPUT_SIZE {
-        return;
-    }
-    let offset = index * HALF_DIMENSIONS;
-    
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_avx2() {
-            unsafe { sub_weights_avx2(acc, &weights[offset..offset + HALF_DIMENSIONS]); }
-            return;
-        }
-    }
-    
-    for i in 0..HALF_DIMENSIONS {
-        acc.values[i] = acc.values[i].saturating_sub(weights[offset + i]);
-    }
-}
-
-/// Used for incremental updates during make_move
-pub fn update_feature(acc: &mut Accumulator, index: usize, add: bool) {
-    let net = match NETWORK.get() {
-        Some(n) => n,
-        None => return,
-    };
-    
-    if add {
-        add_weights(acc, index, &net.ft_weights);
-    } else {
-        sub_weights(acc, index, &net.ft_weights);
-    }
-}
-
-/// Batch update features for better performance
-pub fn update_feature_batch(acc: &mut Accumulator, updates: &[(usize, bool)]) {
-    let net = unsafe { get_network() };
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_avx2() {
-            unsafe {
-                match updates.len() {
-                    2 => update_feature_batch_avx2_2(acc, updates[0], updates[1], &net.ft_weights),
-                    3 => update_feature_batch_avx2_3(acc, updates[0], updates[1], updates[2], &net.ft_weights),
-                    _ => update_feature_batch_avx2(acc, updates, &net.ft_weights),
-                }
-            }
-            return;
-        }
+        let e = &mut self.stack[self.top];
+        e.computed = [false; 2];
+        e.dirty = dirty;
     }
 
-    for &(index, add) in updates {
-        if index == usize::MAX || index >= INPUT_SIZE {
-            continue;
-        }
-        let offset = index * HALF_DIMENSIONS;
-        if add {
-            for i in 0..HALF_DIMENSIONS {
-                acc.values[i] = acc.values[i].saturating_add(net.ft_weights[offset + i]);
-            }
+    #[inline(always)]
+    pub fn pop(&mut self) {
+        // Moves made before the last reset() can not be popped back to; the base
+        // entry is simply recomputed from the board in that case.
+        if self.top == 0 {
+            self.stack[0].computed = [false; 2];
         } else {
+            self.top -= 1;
+        }
+    }
+}
+
+fn offset(perspective: Color, king_sq: Square, piece: (u8, Square)) -> usize {
+    let color = if piece.0 < 6 { Color::White } else { Color::Black };
+    make_index(perspective, king_sq, piece.1, PieceType::from((piece.0 % 6) as usize), color)
+}
+
+fn ensure_computed(board: &mut Board, side: Color) {
+    let p = side as usize;
+    let top = board.nnue.top;
+    if board.nnue.stack[top].computed[p] {
+        return;
+    }
+    // Find the closest usable ancestor.
+    let mut i = top;
+    let base = loop {
+        if board.nnue.stack[i].dirty.king_moved & (1 << p) != 0 || i == 0 {
+            break None;
+        }
+        i -= 1;
+        if board.nnue.stack[i].computed[p] {
+            break Some(i);
+        }
+    };
+    match base {
+        Some(base) => {
+            let king_sq = board.king_sq[p];
+            for j in base + 1..=top {
+                let (lo, hi) = board.nnue.stack.split_at_mut(j);
+                let (src, dst) = (&lo[j - 1].acc[p], &mut hi[0]);
+                apply_dirty(src, &mut dst.acc[p], &dst.dirty, side, king_sq);
+                dst.computed[p] = true;
+            }
+        }
+        None => refresh(board, side),
+    }
+}
+
+fn apply_dirty(src: &Accumulator, dst: &mut Accumulator, d: &Dirty, side: Color, ksq: Square) {
+    let w = &network().ft_weights;
+    let row = |piece| &w[offset(side, ksq, piece)];
+    match (d.add.0 != NO_PIECE, d.sub[0].0 != NO_PIECE, d.sub[1].0 != NO_PIECE) {
+        (true, true, false) => {
+            let (a, s) = (row(d.add), row(d.sub[0]));
             for i in 0..HALF_DIMENSIONS {
-                acc.values[i] = acc.values[i].saturating_sub(net.ft_weights[offset + i]);
+                dst.values[i] = src.values[i].wrapping_add(a[i]).wrapping_sub(s[i]);
             }
         }
-    }
-}
-
-#[inline(always)]
-fn valid_feature_offset(index: usize) -> Option<usize> {
-    if index != usize::MAX && index < INPUT_SIZE {
-        Some(index * HALF_DIMENSIONS)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn update_feature_batch_avx2_2(
-    acc: &mut Accumulator,
-    u0: (usize, bool),
-    u1: (usize, bool),
-    weights: &[i16],
-) {
-    use std::arch::x86_64::*;
-
-    let (idx0, add0) = u0;
-    let (idx1, add1) = u1;
-
-    let off0 = valid_feature_offset(idx0);
-    let off1 = valid_feature_offset(idx1);
-
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-
-    unsafe {
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let mut sum = _mm256_load_si256(acc_ptr.add(i) as *const __m256i);
-
-            if let Some(off) = off0 {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = if add0 { _mm256_adds_epi16(sum, w) } else { _mm256_subs_epi16(sum, w) };
-            }
-            if let Some(off) = off1 {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = if add1 { _mm256_adds_epi16(sum, w) } else { _mm256_subs_epi16(sum, w) };
-            }
-
-            _mm256_store_si256(acc_ptr.add(i) as *mut __m256i, sum);
-        }
-    }
-   
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn update_feature_batch_avx2_3(
-    acc: &mut Accumulator,
-    u0: (usize, bool),
-    u1: (usize, bool),
-    u2: (usize, bool),
-    weights: &[i16],
-) {
-    use std::arch::x86_64::*;
-
-    let (idx0, add0) = u0;
-    let (idx1, add1) = u1;
-    let (idx2, add2) = u2;
-
-    let off0 = valid_feature_offset(idx0);
-    let off1 = valid_feature_offset(idx1);
-    let off2 = valid_feature_offset(idx2);
-
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-
-    unsafe {
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let mut sum = _mm256_load_si256(acc_ptr.add(i) as *const __m256i);
-
-            if let Some(off) = off0 {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = if add0 { _mm256_adds_epi16(sum, w) } else { _mm256_subs_epi16(sum, w) };
-            }
-            if let Some(off) = off1 {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = if add1 { _mm256_adds_epi16(sum, w) } else { _mm256_subs_epi16(sum, w) };
-            }
-            if let Some(off) = off2 {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = if add2 { _mm256_adds_epi16(sum, w) } else { _mm256_subs_epi16(sum, w) };
-            }
-
-            _mm256_store_si256(acc_ptr.add(i) as *mut __m256i, sum);
-        }
-    }
-}
-
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn update_feature_batch_avx2(
-    acc: &mut Accumulator,
-    updates: &[(usize, bool)],
-    weights: &[i16],
-) {
-    use std::arch::x86_64::*;
-
-    // Separate adds and subs to remove branching in the hot loop
-    let mut add_indices = [0usize; 16];
-    let mut sub_indices = [0usize; 16];
-    let mut add_count = 0;
-    let mut sub_count = 0;
-
-    for &(idx, add) in updates {
-        if idx != usize::MAX && idx < INPUT_SIZE {
-            let offset = idx * HALF_DIMENSIONS;
-            if add {
-                add_indices[add_count] = offset;
-                add_count += 1;
-            } else {
-                sub_indices[sub_count] = offset;
-                sub_count += 1;
+        (true, true, true) => {
+            let (a, s, t) = (row(d.add), row(d.sub[0]), row(d.sub[1]));
+            for i in 0..HALF_DIMENSIONS {
+                dst.values[i] =
+                    src.values[i].wrapping_add(a[i]).wrapping_sub(s[i]).wrapping_sub(t[i]);
             }
         }
-    }
-
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-
-    // Process 16 i16 values (256 bits) per iteration
-    unsafe { 
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let mut sum = _mm256_load_si256(acc_ptr.add(i) as *const __m256i);
-
-            // Apply Additions (No branching!)
-            for k in 0..add_count {
-                let offset = *add_indices.get_unchecked(k);
-                let w = _mm256_loadu_si256(w_ptr.add(offset + i) as *const __m256i);
-                sum = _mm256_adds_epi16(sum, w);
-            }
-
-            // Apply Subtractions (No branching!)
-            for k in 0..sub_count {
-                let offset = *sub_indices.get_unchecked(k);
-                let w = _mm256_loadu_si256(w_ptr.add(offset + i) as *const __m256i);
-                sum = _mm256_subs_epi16(sum, w);
-            }
-
-            _mm256_store_si256(acc_ptr.add(i) as *mut __m256i, sum);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_weights_avx2(acc: &mut Accumulator, weights: &[i16]) {
-    use std::arch::x86_64::*;
-    
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-    
-    // Process 16 i16 values at a time (256 bits)
-    for i in (0..HALF_DIMENSIONS).step_by(16) {
-        unsafe {
-            let a = _mm256_loadu_si256(acc_ptr.add(i) as *const __m256i);
-            let w = _mm256_loadu_si256(w_ptr.add(i) as *const __m256i);
-            let sum = _mm256_adds_epi16(a, w);
-            _mm256_storeu_si256(acc_ptr.add(i) as *mut __m256i, sum);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub_weights_avx2(acc: &mut Accumulator, weights: &[i16]) {
-    use std::arch::x86_64::*;
-    
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-    
-    for i in (0..HALF_DIMENSIONS).step_by(16) {
-        unsafe {
-            let a = _mm256_loadu_si256(acc_ptr.add(i) as *const __m256i);
-            let w = _mm256_loadu_si256(w_ptr.add(i) as *const __m256i);
-            let diff = _mm256_subs_epi16(a, w);
-            _mm256_storeu_si256(acc_ptr.add(i) as *mut __m256i, diff);
-        }
-    }
-}
-
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_feature_offsets_avx2(
-    acc: &mut Accumulator,
-    feature_offsets: &[usize],
-    weights: &[i16],
-) {
-    use std::arch::x86_64::*;
-
-    let acc_ptr = acc.values.as_mut_ptr();
-    let w_ptr = weights.as_ptr();
-
-    unsafe {
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let mut sum = _mm256_load_si256(acc_ptr.add(i) as *const __m256i);
-
-            for &off in feature_offsets {
-                let w = _mm256_loadu_si256(w_ptr.add(off + i) as *const __m256i);
-                sum = _mm256_adds_epi16(sum, w);
-            }
-
-            _mm256_store_si256(acc_ptr.add(i) as *mut __m256i, sum);
-        }
-    }
-}
-
-pub fn refresh_accumulator_side(board: &Board, perspective: Color) -> Accumulator {
-    let net = match NETWORK.get() {
-        Some(n) => n,
-        None => return Accumulator::default(),
-    };
-
-    let mut acc = Accumulator::default();
-    acc.values.copy_from_slice(&net.ft_biases);
-
-    let king_sq = board.king_sq[perspective as usize];
-
-    // Max non-king pieces on board is 30, so 32 is safe.
-    let mut feature_offsets = [0usize; 32];
-    let mut feature_count = 0usize;
-
-    for pt_idx in 0..5 {
-        let pt = PieceType::from(pt_idx);
-        for c_idx in 0..2 {
-            let pc = if c_idx == 0 { Color::White } else { Color::Black };
-            let mut bb = board.pieces[pt_idx][c_idx];
-
-            while bb != 0 {
-                let sq = bb.trailing_zeros() as u8;
-                bb &= bb - 1;
-
-                let idx = make_index(perspective, king_sq, sq, pt, pc);
-                if idx != usize::MAX && feature_count < feature_offsets.len() {
-                    feature_offsets[feature_count] = idx * HALF_DIMENSIONS;
-                    feature_count += 1;
-                }
+        (false, true, false) => {
+            let s = row(d.sub[0]);
+            for i in 0..HALF_DIMENSIONS {
+                dst.values[i] = src.values[i].wrapping_sub(s[i]);
             }
         }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2() {
-        unsafe {
-            add_feature_offsets_avx2(&mut acc, &feature_offsets[..feature_count], &net.ft_weights);
-        }
-        return acc;
-    }
-
-    for &off in &feature_offsets[..feature_count] {
-        for i in 0..HALF_DIMENSIONS {
-            acc.values[i] = acc.values[i].saturating_add(net.ft_weights[off + i]);
+        _ => {
+            debug_assert!(d.add.0 == NO_PIECE && d.sub[0].0 == NO_PIECE);
+            *dst = *src;
         }
     }
-
-    acc
 }
 
-
-pub fn refresh_accumulator(board: &Board) -> [Accumulator; 2] {
-    [
-        refresh_accumulator_side(board, Color::White),
-        refresh_accumulator_side(board, Color::Black),
-    ]
-}
-
-
-/// Clipped ReLU: clamp to [0, 127] for i16 input
-#[inline]
-fn crelu_i16(x: i16) -> u8 {
-    x.clamp(0, 127) as u8
-}
-
-/// Clipped ReLU for i32 after scaling
-#[inline]
-fn crelu_i32(x: i32) -> u8 {
-    (x >> WEIGHT_SCALE_BITS).clamp(0, 127) as u8
-}
-
-/// Evaluate the current position using NNUE
-pub fn evaluate(board: &Board) -> i32 {
-    let net = unsafe {
-        get_network()
-    };
-
-    let (stm_acc, nstm_acc) = if board.side_to_move == Color::White {
-        (&board.accumulator[0], &board.accumulator[1])
-    } else {
-        (&board.accumulator[1], &board.accumulator[0])
-    };
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if use_avx2() {
-            return unsafe { evaluate_avx2(net, stm_acc, nstm_acc) };
-        }
+fn refresh(board: &mut Board, side: Color) {
+    let net = network();
+    let p = side as usize;
+    let king_sq = board.king_sq[p];
+    let state = &mut board.nnue;
+    if state.cache.is_empty() {
+        state.cache =
+            vec![CacheEntry { acc: Accumulator::default(), pieces: [[0; 2]; 5], valid: false }; 128];
     }
-    
-    evaluate_scalar(net, stm_acc, nstm_acc)
-}
-
-fn evaluate_scalar(net: &Network, stm_acc: &Accumulator, nstm_acc: &Accumulator) -> i32 {
-    // Build clipped input (512 u8 values)
-    let mut input = [0u8; 512];
-    for i in 0..HALF_DIMENSIONS {
-        input[i] = crelu_i16(stm_acc.values[i]);
-        input[HALF_DIMENSIONS + i] = crelu_i16(nstm_acc.values[i]);
+    let c = &mut state.cache[p * 64 + king_sq as usize];
+    if !c.valid {
+        c.acc.values = net.ft_biases.0;
+        c.pieces = [[0; 2]; 5];
+        c.valid = true;
     }
-
-    // Layer 1: 512 -> 32
-    let mut l1_out = [0i32; L2_SIZE];
-    for i in 0..L2_SIZE {
-        let mut sum = net.l1_biases[i];
-        for j in 0..512 {
-            sum += (input[j] as i32) * (net.l1_weights[i * 512 + j] as i32);
-        }
-        l1_out[i] = sum;
-    }
-
-    // Layer 2: 32 -> 32
-    let mut l2_out = [0i32; L3_SIZE];
-    for i in 0..L3_SIZE {
-        let mut sum = net.l2_biases[i];
-        for j in 0..L2_SIZE {
-            let inp = crelu_i32(l1_out[j]) as i32;
-            sum += inp * (net.l2_weights[i * L2_SIZE + j] as i32);
-        }
-        l2_out[i] = sum;
-    }
-
-    // Layer 3 (output): 32 -> 1
-    let mut output = net.l3_bias;
-    for j in 0..L3_SIZE {
-        let inp = crelu_i32(l2_out[j]) as i32;
-        output += inp * (net.l3_weights[j] as i32);
-    }
-    
-    (output / FV_SCALE).clamp(-30000, 30000)
-}
-
-// #[cfg(target_arch = "x86_64")]
-// #[target_feature(enable = "avx2")]
-// unsafe fn evaluate_avx2(net: &Network, stm_acc: &Accumulator, nstm_acc: &Accumulator) -> i32 {
-//     use std::arch::x86_64::*;
-    
-//     // Build clipped input vector (512 i8 values stored as u8)
-//     let mut input = [0i8; 512];
-    
-//     unsafe {
-//         let zero = _mm256_setzero_si256();
-//         let max_val = _mm256_set1_epi16(127);
-        
-//         // Process STM accumulator
-//         for i in (0..HALF_DIMENSIONS).step_by(16) {
-//             let v = _mm256_loadu_si256(stm_acc.values.as_ptr().add(i) as *const __m256i);
-//             let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), max_val);
-//             // Pack to bytes
-//             let packed = _mm256_packs_epi16(clamped, zero);
-//             let permuted = _mm256_permute4x64_epi64(packed, 0b11011000);
-//             _mm_storeu_si128(
-//                 input.as_mut_ptr().add(i) as *mut __m128i,
-//                 _mm256_castsi256_si128(permuted)
-//             );
-//         }
-        
-//         // Process NSTM accumulator
-//         for i in (0..HALF_DIMENSIONS).step_by(16) {
-//             let v = _mm256_loadu_si256(nstm_acc.values.as_ptr().add(i) as *const __m256i);
-//             let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), max_val);
-//             let packed = _mm256_packs_epi16(clamped, zero);
-//             let permuted = _mm256_permute4x64_epi64(packed, 0b11011000);
-//             _mm_storeu_si128(
-//                 input.as_mut_ptr().add(HALF_DIMENSIONS + i) as *mut __m128i,
-//                 _mm256_castsi256_si128(permuted)
-//             );
-//         }
-
-//         // Layer 1: 512 -> 32 using AVX2 dot products
-//         let mut l1_out = [0i32; L2_SIZE];
-        
-//         for i in 0..L2_SIZE {
-//             let mut sum = _mm256_setzero_si256();
-//             let weights_base = i * 512;
-            
-//             // Process 32 elements at a time
-//             for j in (0..512).step_by(32) {
-//                 let inp = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
-//                 let wgt = _mm256_loadu_si256(net.l1_weights.as_ptr().add(weights_base + j) as *const __m256i);
-                
-//                 // Multiply and add horizontally
-//                 let product = _mm256_maddubs_epi16(inp, wgt);
-//                 let product_32 = _mm256_madd_epi16(product, _mm256_set1_epi16(1));
-//                 sum = _mm256_add_epi32(sum, product_32);
-//             }
-            
-//             // Horizontal sum
-//             let sum128 = _mm_add_epi32(
-//                 _mm256_castsi256_si128(sum),
-//                 _mm256_extracti128_si256(sum, 1)
-//             );
-//             let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
-//             let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
-            
-//             l1_out[i] = net.l1_biases[i] + _mm_cvtsi128_si32(sum32);
-//         }
-
-//         // Layer 2: 32 -> 32 (smaller, use scalar)
-//         let mut l2_out = [0i32; L3_SIZE];
-//         for i in 0..L3_SIZE {
-//             let mut sum = net.l2_biases[i];
-//             for j in 0..L2_SIZE {
-//                 let inp = (l1_out[j] >> WEIGHT_SCALE_BITS).clamp(0, 127);
-//                 sum += inp * (net.l2_weights[i * L2_SIZE + j] as i32);
-//             }
-//             l2_out[i] = sum;
-//         }
-
-//         // Layer 3: 32 -> 1
-//         let mut output = net.l3_bias;
-//         for j in 0..L3_SIZE {
-//             let inp = (l2_out[j] >> WEIGHT_SCALE_BITS).clamp(0, 127);
-//             output += inp * (net.l3_weights[j] as i32);
-//         }
-
-//         (output / FV_SCALE).clamp(-30000, 30000)
-//     }
-// }
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn evaluate_avx2(net: &Network, stm_acc: &Accumulator, nstm_acc: &Accumulator) -> i32 {
-    use std::arch::x86_64::*;
-
-    #[repr(C, align(64))]
-    struct AlignedInput {
-        data: [u8; 512],
-    }
-
-    let mut input = MaybeUninit::<AlignedInput>::uninit();
-    let input_ptr = input.as_mut_ptr() as *mut u8;
-
-    let zero = _mm256_setzero_si256();
-    let max_val = _mm256_set1_epi16(127);
-    let ones = _mm256_set1_epi16(1);
-
-    unsafe {
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let v = _mm256_load_si256(stm_acc.values.as_ptr().add(i) as *const __m256i);
-            let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), max_val);
-            let packed = _mm256_packus_epi16(clamped, zero);
-            let permuted = _mm256_permute4x64_epi64(packed, 0b11011000);
-            _mm_store_si128(
-                input_ptr.add(i) as *mut __m128i,
-                _mm256_castsi256_si128(permuted),
-            );
-        }
-
-        for i in (0..HALF_DIMENSIONS).step_by(16) {
-            let v = _mm256_load_si256(nstm_acc.values.as_ptr().add(i) as *const __m256i);
-            let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), max_val);
-            let packed = _mm256_packus_epi16(clamped, zero);
-            let permuted = _mm256_permute4x64_epi64(packed, 0b11011000);
-            _mm_store_si128(
-                input_ptr.add(HALF_DIMENSIONS + i) as *mut __m128i,
-                _mm256_castsi256_si128(permuted),
-            );
-        }
-    }
-
-    let mut l1_out = [0i32; L2_SIZE];
-
-    for i in 0..L2_SIZE {
-        let weights_base = i * 512;
-
-        let mut acc0 = _mm256_setzero_si256();
-        let mut acc1 = _mm256_setzero_si256();
-        let mut acc2 = _mm256_setzero_si256();
-        let mut acc3 = _mm256_setzero_si256();
-
-        let mut j = 0usize;
-        unsafe {
-            while j < 512 {
-                let inp0 = _mm256_load_si256(input_ptr.add(j) as *const __m256i);
-                let wgt0 =
-                    _mm256_loadu_si256(net.l1_weights.as_ptr().add(weights_base + j) as *const __m256i);
-                let p0 = _mm256_maddubs_epi16(inp0, wgt0);
-                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones));
-
-                let j1 = j + 32;
-                let inp1 = _mm256_load_si256(input_ptr.add(j1) as *const __m256i);
-                let wgt1 = _mm256_loadu_si256(
-                    net.l1_weights.as_ptr().add(weights_base + j1) as *const __m256i,
-                );
-                let p1 = _mm256_maddubs_epi16(inp1, wgt1);
-                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones));
-
-                let j2 = j + 64;
-                let inp2 = _mm256_load_si256(input_ptr.add(j2) as *const __m256i);
-                let wgt2 = _mm256_loadu_si256(
-                    net.l1_weights.as_ptr().add(weights_base + j2) as *const __m256i,
-                );
-                let p2 = _mm256_maddubs_epi16(inp2, wgt2);
-                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2, ones));
-
-                let j3 = j + 96;
-                let inp3 = _mm256_load_si256(input_ptr.add(j3) as *const __m256i);
-                let wgt3 = _mm256_loadu_si256(
-                    net.l1_weights.as_ptr().add(weights_base + j3) as *const __m256i,
-                );
-                let p3 = _mm256_maddubs_epi16(inp3, wgt3);
-                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3, ones));
-
-                j += 128;
-            }
-        }
-    
-        let sum = _mm256_add_epi32(_mm256_add_epi32(acc0, acc1), _mm256_add_epi32(acc2, acc3));
-
-        let sum128 = _mm_add_epi32(
-            _mm256_castsi256_si128(sum),
-            _mm256_extracti128_si256(sum, 1),
-        );
-        let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
-        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
-
-        l1_out[i] = net.l1_biases[i] + _mm_cvtsi128_si32(sum32);
-    }
-
-    let mut l1_relu = [0i32; L2_SIZE];
-    for j in 0..L2_SIZE {
-        l1_relu[j] = (l1_out[j] >> WEIGHT_SCALE_BITS).clamp(0, 127);
-    }
-
-    let mut l2_out = [0i32; L3_SIZE];
-    for i in 0..L3_SIZE {
-        let mut sum = net.l2_biases[i];
-        let row = i * L2_SIZE;
-        for j in 0..L2_SIZE {
-            sum += l1_relu[j] * (net.l2_weights[row + j] as i32);
-        }
-        l2_out[i] = sum;
-    }
-
-    let mut output = net.l3_bias;
-    for j in 0..L3_SIZE {
-        let inp = (l2_out[j] >> WEIGHT_SCALE_BITS).clamp(0, 127);
-        output += inp * (net.l3_weights[j] as i32);
-    }
-
-    (output / FV_SCALE).clamp(-30000, 30000)
-}
-
-
-pub fn add_piece(board: &mut Board, sq: Square, pt: PieceType, pc: Color) {
-    let net = match NETWORK.get() {
-        Some(n) => n,
-        None => return,
-    };
-    
-    if pt == PieceType::King {
-        return;
-    }
-    
-    let wk_sq = board.pieces[PieceType::King as usize][Color::White as usize].trailing_zeros() as u8;
-    let bk_sq = board.pieces[PieceType::King as usize][Color::Black as usize].trailing_zeros() as u8;
-    
-    let idx_w = make_index(Color::White, wk_sq, sq, pt, pc);
-    let idx_b = make_index(Color::Black, bk_sq, sq, pt, pc);
-    
-    add_weights(&mut board.accumulator[0], idx_w, &net.ft_weights);
-    add_weights(&mut board.accumulator[1], idx_b, &net.ft_weights);
-}
-
-pub fn remove_piece(board: &mut Board, sq: Square, pt: PieceType, pc: Color) {
-    let net = match NETWORK.get() {
-        Some(n) => n,
-        None => return,
-    };
-    
-    if pt == PieceType::King {
-        return;
-    }
-    
-    let wk_sq = board.pieces[PieceType::King as usize][Color::White as usize].trailing_zeros() as u8;
-    let bk_sq = board.pieces[PieceType::King as usize][Color::Black as usize].trailing_zeros() as u8;
-    
-    let idx_w = make_index(Color::White, wk_sq, sq, pt, pc);
-    let idx_b = make_index(Color::Black, bk_sq, sq, pt, pc);
-    
-    sub_weights(&mut board.accumulator[0], idx_w, &net.ft_weights);
-    sub_weights(&mut board.accumulator[1], idx_b, &net.ft_weights);
-}
-
-
-
-pub fn debug_eval(board: &Board) {
-    let net = match NETWORK.get() {
-        Some(n) => n,
-        None => {
-            println!("Network not loaded!");
-            return;
-        }
-    };
-
-    let wk = board.pieces[PieceType::King as usize][Color::White as usize].trailing_zeros();
-    let bk = board.pieces[PieceType::King as usize][Color::Black as usize].trailing_zeros();
-    
-    println!("=== NNUE Debug ===");
-    println!("White king sq: {}, Black king sq: {}", wk, bk);
-    println!("Side to move: {:?}", board.side_to_move);
-    
-    let mut w_features = 0usize;
-    let mut b_features = 0usize;
-    
-    for pt_idx in 0..5 {
-        let _pt = PieceType::from(pt_idx);
-        for c in 0..2 {
-            let _pc = if c == 0 { Color::White } else { Color::Black };
-            let count = board.pieces[pt_idx][c].count_ones() as usize;
-            w_features += count;
-            b_features += count;
-        }
-    }
-    
-    println!("Active features per perspective: {}", w_features);
-    println!("Acc[0] (White) first 8: {:?}", &board.accumulator[0].values[0..8]);
-    println!("Acc[1] (Black) first 8: {:?}", &board.accumulator[1].values[0..8]);
-    
-    // Check if accumulators look reasonable
-    let sum_w: i64 = board.accumulator[0].values.iter().map(|&x| x as i64).sum();
-    let sum_b: i64 = board.accumulator[1].values.iter().map(|&x| x as i64).sum();
-    println!("Acc[0] sum: {}, Acc[1] sum: {}", sum_w, sum_b);
-    
-    let score = evaluate(board);
-    println!("NNUE eval: {} cp", score);
-    println!("==================");
-}
-
-
-fn read_i16_vec<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<i16>> {
-    let mut buffer = vec![0u8; len * 2];
-    reader.read_exact(&mut buffer)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in buffer.chunks_exact(2) {
-        out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    Ok(out)
-}
-
-fn read_i32_vec<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<i32>> {
-    let mut buffer = vec![0u8; len * 4];
-    reader.read_exact(&mut buffer)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in buffer.chunks_exact(4) {
-        out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Ok(out)
-}
-
-fn read_i8_vec<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<i8>> {
-    let mut buffer = vec![0u8; len];
-    reader.read_exact(&mut buffer)?;
-    Ok(buffer.iter().map(|&b| b as i8).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_make_index_bounds() {
-        for king_sq in 0..64u8 {
-            for piece_sq in 0..64u8 {
-                for pt in [PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen] {
-                    for piece_color in [Color::White, Color::Black] {
-                        for perspective in [Color::White, Color::Black] {
-                            let idx = make_index(perspective, king_sq, piece_sq, pt, piece_color);
-                            assert!(idx < INPUT_SIZE, 
-                                "Index {} >= {} for k={}, p={}, pt={:?}, pc={:?}, persp={:?}",
-                                idx, INPUT_SIZE, king_sq, piece_sq, pt, piece_color, perspective);
-                        }
+    for pt in 0..5 {
+        for (ci, color) in [Color::White, Color::Black].into_iter().enumerate() {
+            let now = board.pieces[pt][ci];
+            let old = std::mem::replace(&mut c.pieces[pt][ci], now);
+            let mut diff = now ^ old;
+            while diff != 0 {
+                let sq = diff.trailing_zeros() as Square;
+                diff &= diff - 1;
+                let row = &net.ft_weights[make_index(side, king_sq, sq, pt.into(), color)];
+                if now >> sq & 1 != 0 {
+                    for i in 0..HALF_DIMENSIONS {
+                        c.acc.values[i] = c.acc.values[i].wrapping_add(row[i]);
+                    }
+                } else {
+                    for i in 0..HALF_DIMENSIONS {
+                        c.acc.values[i] = c.acc.values[i].wrapping_sub(row[i]);
                     }
                 }
             }
         }
     }
-    
-    #[test]
-    fn test_orient() {
-        assert_eq!(orient(Color::White, 0), 0);
-        assert_eq!(orient(Color::Black, 0), 63);
-        assert_eq!(orient(Color::White, 63), 63);
-        assert_eq!(orient(Color::Black, 63), 0);
-        assert_eq!(orient(Color::White, 4), 4);
-        assert_eq!(orient(Color::Black, 4), 59);
+    let e = &mut state.stack[state.top];
+    e.acc[p] = c.acc;
+    e.computed[p] = true;
+}
+
+/// Raw network output from the side to move's point of view, in the network's
+/// internal units (a pawn is worth roughly 200).
+pub fn evaluate(board: &mut Board) -> i32 {
+    ensure_computed(board, Color::White);
+    ensure_computed(board, Color::Black);
+    let us = board.side_to_move as usize;
+    let acc = &board.nnue.stack[board.nnue.top].acc;
+
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("avx2") {
+        return unsafe { propagate_vnni(network(), &acc[us], &acc[us ^ 1]) };
+    } else if is_x86_feature_detected!("avx2") {
+        return unsafe { propagate_avx2(network(), &acc[us], &acc[us ^ 1]) };
     }
-    
-    #[test]
-    fn test_symmetric_positions() {
-        let idx_w = make_index(Color::White, 4, 12, PieceType::Pawn, Color::White);
-        let idx_b = make_index(Color::Black, 60, 52, PieceType::Pawn, Color::Black);
-        assert_eq!(idx_w, idx_b, "Symmetric positions should have equal indices");
+    propagate_scalar(network(), &acc[us], &acc[us ^ 1])
+}
+
+fn propagate_scalar(net: &Network, us: &Accumulator, them: &Accumulator) -> i32 {
+    let clip = |v: i32| (v >> WEIGHT_SCALE_BITS).clamp(0, 127);
+    let mut l1 = net.l1_biases.0;
+    for i in 0..L1_INPUTS {
+        let v = if i < HALF_DIMENSIONS { us.values[i] } else { them.values[i - HALF_DIMENSIONS] };
+        let v = v.clamp(0, 127) as i32;
+        for (o, sum) in l1.iter_mut().enumerate() {
+            *sum += v * net.l1_weights.0[i / 4][o * 4 + i % 4] as i32;
+        }
     }
-    
+    let mut l2 = net.l2_biases.0;
+    for i in 0..L2_SIZE {
+        for (o, sum) in l2.iter_mut().enumerate() {
+            *sum += clip(l1[i]) * net.l2_weights.0[i / 4][o * 4 + i % 4] as i32;
+        }
+    }
+    let mut out = net.l3_bias;
+    for i in 0..L3_SIZE {
+        out += clip(l2[i]) * net.l3_weights.0[i] as i32;
+    }
+    out / FV_SCALE
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn propagate_avx2(net: &Network, us: &Accumulator, them: &Accumulator) -> i32 {
+    unsafe { propagate_simd::<false>(net, us, them) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn propagate_vnni(net: &Network, us: &Accumulator, them: &Accumulator) -> i32 {
+    unsafe { propagate_simd::<true>(net, us, them) }
+}
+
+/// Shared inference body; inlined into the two wrappers above so that it is
+/// compiled with their instruction sets.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn propagate_simd<const VNNI: bool>(net: &Network, us: &Accumulator, them: &Accumulator) -> i32 {
+    use std::arch::x86_64::*;
+
+    let mut input = Aligned([0u8; L1_INPUTS]);
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+
+    unsafe {
+        let inp = input.0.as_mut_ptr();
+        // Signed-saturating pack clamps to 127, max() clamps at 0.
+        for (half, acc) in [us, them].into_iter().enumerate() {
+            for i in (0..HALF_DIMENSIONS).step_by(32) {
+                let a = _mm256_load_si256(acc.values.as_ptr().add(i).cast());
+                let b = _mm256_load_si256(acc.values.as_ptr().add(i + 16).cast());
+                let v = _mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0b11_01_10_00);
+                let dst = inp.add(half * HALF_DIMENSIONS + i);
+                _mm256_store_si256(dst.cast(), _mm256_max_epi8(v, zero));
+            }
+        }
+
+        // maddubs can not saturate here: 2 * 127 * 128 < 32768.
+        macro_rules! layer {
+            ($biases:expr, $weights:expr, $input:expr, $inputs:expr) => {{
+                let bias = $biases.0.as_ptr();
+                let mut sum = [
+                    _mm256_load_si256(bias.cast()),
+                    _mm256_load_si256(bias.add(8).cast()),
+                    _mm256_load_si256(bias.add(16).cast()),
+                    _mm256_load_si256(bias.add(24).cast()),
+                ];
+                for base in (0..$inputs).step_by(32) {
+                    let v = _mm256_load_si256($input.add(base).cast());
+                    let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)));
+                    let mut nz = !zeros as u32 & 0xFF;
+                    while nz != 0 {
+                        let g = base + 4 * nz.trailing_zeros() as usize;
+                        nz &= nz - 1;
+                        let x = _mm256_set1_epi32($input.add(g).cast::<i32>().read());
+                        let w = $weights.0[g / 4].as_ptr();
+                        for k in 0..4 {
+                            let w = _mm256_load_si256(w.add(32 * k).cast());
+                            sum[k] = if VNNI {
+                                _mm256_dpbusd_avx_epi32(sum[k], x, w)
+                            } else {
+                                _mm256_add_epi32(sum[k], _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones))
+                            };
+                        }
+                    }
+                }
+                let lo = _mm256_packs_epi32(
+                    _mm256_srai_epi32(sum[0], WEIGHT_SCALE_BITS),
+                    _mm256_srai_epi32(sum[1], WEIGHT_SCALE_BITS),
+                );
+                let hi = _mm256_packs_epi32(
+                    _mm256_srai_epi32(sum[2], WEIGHT_SCALE_BITS),
+                    _mm256_srai_epi32(sum[3], WEIGHT_SCALE_BITS),
+                );
+                let v = _mm256_max_epi8(_mm256_packs_epi16(lo, hi), zero);
+                _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+            }};
+        }
+
+        let mut l1 = Aligned([0u8; L2_SIZE]);
+        let v = layer!(net.l1_biases, net.l1_weights, inp, L1_INPUTS);
+        _mm256_store_si256(l1.0.as_mut_ptr().cast(), v);
+        let v = layer!(net.l2_biases, net.l2_weights, l1.0.as_ptr(), L2_SIZE);
+
+        let p = _mm256_maddubs_epi16(v, _mm256_load_si256(net.l3_weights.0.as_ptr().cast()));
+        let p = _mm256_madd_epi16(p, ones);
+        let s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
+        (net.l3_bias + _mm_cvtsi128_si32(s)) / FV_SCALE
+    }
+}
+
+fn read_bytes<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_i16s<R: Read>(r: &mut R, out: &mut [i16]) -> io::Result<()> {
+    let buf = read_bytes(r, out.len() * 2)?;
+    for (v, b) in out.iter_mut().zip(buf.chunks_exact(2)) {
+        *v = i16::from_le_bytes([b[0], b[1]]);
+    }
+    Ok(())
+}
+
+fn read_i32s<R: Read>(r: &mut R, out: &mut [i32]) -> io::Result<()> {
+    let buf = read_bytes(r, out.len() * 4)?;
+    for (v, b) in out.iter_mut().zip(buf.chunks_exact(4)) {
+        *v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moves::MoveList;
+    use crate::{movegen, START_FEN};
+
     #[test]
-    fn test_halfkp_index_alias() {
-        let idx1 = make_index(Color::White, 4, 12, PieceType::Pawn, Color::White);
-        let idx2 = halfkp_index(4, 12, PieceType::Pawn, Color::White, Color::White);
-        assert_eq!(idx1, idx2);
+    fn index_bounds() {
+        let mut max = 0;
+        for k in 0..64 {
+            for s in 0..64 {
+                for pt in 0..5usize {
+                    for c in [Color::White, Color::Black] {
+                        for p in [Color::White, Color::Black] {
+                            max = max.max(make_index(p, k, s, pt.into(), c));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(max, INPUT_SIZE - 1);
+    }
+
+    #[test]
+    fn rotated_positions_share_features() {
+        // The black perspective is a 180 degree rotation, not a vertical flip.
+        assert_eq!(
+            make_index(Color::White, 4, 12, PieceType::Pawn, Color::White),
+            make_index(Color::Black, 59, 51, PieceType::Pawn, Color::Black)
+        );
+    }
+
+    /// Lazy updates, the king cache and the SIMD path must all agree with a
+    /// from-scratch scalar evaluation along random games.
+    #[test]
+    fn incremental_matches_scratch() {
+        movegen::init();
+        let net = Network::load(concat!(env!("CARGO_MANIFEST_DIR"), "/nn-62ef826d1a6d.nnue"));
+        NETWORK.get_or_init(|| net.unwrap());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for fen in [START_FEN, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"] {
+            for _ in 0..15 {
+                let mut b = Board::from_fen(fen).unwrap();
+                let mut made = Vec::new();
+                for _ in 0..120 {
+                    let mut list = MoveList::new();
+                    b.generate_pseudo_legal_moves(&mut list);
+                    let m = list.get(rng() as usize % list.len());
+                    b.make_move(m);
+                    if b.was_illegal() {
+                        b.unmake_move(m);
+                        continue;
+                    }
+                    made.push(m);
+                    if rng() % 4 == 0 {
+                        b.unmake_move(made.pop().unwrap());
+                    }
+                    if rng() % 3 == 0 {
+                        let fast = evaluate(&mut b);
+                        let mut fresh = Board::from_fen(&b.to_fen()).unwrap();
+                        ensure_computed(&mut fresh, Color::White);
+                        ensure_computed(&mut fresh, Color::Black);
+                        let us = fresh.side_to_move as usize;
+                        let acc = &fresh.nnue.stack[0].acc;
+                        let slow = propagate_scalar(network(), &acc[us], &acc[us ^ 1]);
+                        assert_eq!(fast, slow, "{}", b.to_fen());
+                    }
+                }
+            }
+        }
     }
 }

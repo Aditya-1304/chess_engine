@@ -1,0 +1,180 @@
+//! Staged move ordering: moves are generated and scored only when needed.
+use crate::board::Board;
+use crate::history::{piece_to, Histories, PieceTo};
+use crate::movegen;
+use crate::moves::{self, Move, MoveList};
+use crate::see::{see_ge, PIECE_VALUE};
+use crate::types::PieceType;
+use std::mem::MaybeUninit;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    TTMove,
+    GenNoisy,
+    GoodNoisy,
+    GenQuiet,
+    Quiet,
+    BadNoisy,
+    Done,
+}
+
+pub struct MovePicker {
+    tt_move: Move,
+    pub stage: Stage,
+    moves: [MaybeUninit<(i32, Move)>; 256],
+    len: usize,
+    cur: usize,
+    bad: [MaybeUninit<Move>; 64],
+    bad_len: usize,
+    bad_cur: usize,
+    /// Noisy moves must win at least this much to be "good".
+    threshold: i32,
+    noisy_only: bool,
+    pub skip_quiets: bool,
+    prev: [PieceTo; 4],
+}
+
+impl MovePicker {
+    pub fn new(b: &Board, tt_move: Move, prev: [PieceTo; 4]) -> Self {
+        Self::build(b, tt_move, prev, 0, false)
+    }
+
+    /// Only captures and queen promotions that win at least `threshold`.
+    pub fn noisy(b: &Board, tt_move: Move, threshold: i32) -> Self {
+        let tt = if moves::is_noisy(tt_move) { tt_move } else { 0 };
+        Self::build(b, tt, [0; 4], threshold, true)
+    }
+
+    fn build(b: &Board, tt_move: Move, prev: [PieceTo; 4], threshold: i32, noisy_only: bool) -> Self {
+        let tt_move = if movegen::is_pseudo_legal(b, tt_move) { tt_move } else { 0 };
+        MovePicker {
+            tt_move,
+            stage: if tt_move != 0 { Stage::TTMove } else { Stage::GenNoisy },
+            moves: [const { MaybeUninit::uninit() }; 256],
+            len: 0,
+            cur: 0,
+            bad: [const { MaybeUninit::uninit() }; 64],
+            bad_len: 0,
+            bad_cur: 0,
+            threshold,
+            noisy_only,
+            skip_quiets: false,
+            prev,
+        }
+    }
+
+    /// Best remaining scored move (selection sort step).
+    #[inline(always)]
+    fn select(&mut self) -> Option<(i32, Move)> {
+        if self.cur >= self.len {
+            return None;
+        }
+        // SAFETY: entries below `len` are initialised by fill().
+        let list = unsafe {
+            std::slice::from_raw_parts_mut(self.moves.as_mut_ptr().cast::<(i32, Move)>(), self.len)
+        };
+        let mut best = self.cur;
+        for i in self.cur + 1..list.len() {
+            if list[i].0 > list[best].0 {
+                best = i;
+            }
+        }
+        list.swap(self.cur, best);
+        self.cur += 1;
+        Some(list[self.cur - 1])
+    }
+
+    #[inline(always)]
+    fn fill(&mut self, list: &MoveList, score: impl Fn(Move) -> i32) {
+        self.len = 0;
+        self.cur = 0;
+        for &m in list.iter() {
+            if m != self.tt_move {
+                self.moves[self.len].write((score(m), m));
+                self.len += 1;
+            }
+        }
+    }
+
+    pub fn next(&mut self, b: &Board, h: &Histories) -> Option<Move> {
+        loop {
+            match self.stage {
+                Stage::TTMove => {
+                    self.stage = Stage::GenNoisy;
+                    return Some(self.tt_move);
+                }
+                Stage::GenNoisy => {
+                    let mut list = MoveList::new();
+                    movegen::generate_noisy(b, &mut list);
+                    self.fill(&list, |m| 16 * crate::see::gain(b, m) + h.capture(b, m));
+                    self.stage = Stage::GoodNoisy;
+                }
+                Stage::GoodNoisy => match self.select() {
+                    Some((score, m)) => {
+                        let threshold =
+                            if self.noisy_only { self.threshold } else { -score / 36 };
+                        if see_ge(b, m, threshold) {
+                            return Some(m);
+                        }
+                        if !self.noisy_only && self.bad_len < self.bad.len() {
+                            self.bad[self.bad_len].write(m);
+                            self.bad_len += 1;
+                        }
+                    }
+                    None => self.stage = if self.noisy_only { Stage::Done } else { Stage::GenQuiet },
+                },
+                Stage::GenQuiet => {
+                    self.stage = Stage::Quiet;
+                    self.len = 0;
+                    self.cur = 0;
+                    if !self.skip_quiets {
+                        let mut list = MoveList::new();
+                        movegen::generate_quiets(b, &mut list);
+                        let danger = movegen::pawn_attack_span(b, b.side_to_move.flip());
+                        let prev = self.prev;
+                        self.fill(&list, |m| {
+                            let pt = piece_to(b, m);
+                            let mut s = 2 * h.main(b, m)
+                                + 2 * h.pawn(b, pt)
+                                + 2 * h.cont(prev[0], pt)
+                                + 2 * h.cont(prev[1], pt)
+                                + h.cont(prev[2], pt)
+                                + h.cont(prev[3], pt);
+                            let piece = b.piece_type_on_unchecked(moves::from_sq(m));
+                            if piece != PieceType::Pawn && piece != PieceType::King {
+                                let v = PIECE_VALUE[piece as usize] * 12;
+                                if danger >> moves::from_sq(m) & 1 != 0 {
+                                    s += v;
+                                }
+                                if danger >> moves::to_sq(m) & 1 != 0 {
+                                    s -= v;
+                                }
+                            }
+                            if movegen::gives_direct_check(b, m) {
+                                s += 10000;
+                            }
+                            s
+                        });
+                    }
+                }
+                Stage::Quiet => {
+                    if !self.skip_quiets {
+                        if let Some((_, m)) = self.select() {
+                            return Some(m);
+                        }
+                    }
+                    self.stage = Stage::BadNoisy;
+                }
+                Stage::BadNoisy => {
+                    if self.bad_cur < self.bad_len {
+                        self.bad_cur += 1;
+                        // SAFETY: entries below bad_len were written above.
+                        return Some(unsafe { self.bad[self.bad_cur - 1].assume_init() });
+                    }
+                    self.stage = Stage::Done;
+                }
+                Stage::Done => return None,
+            }
+        }
+    }
+}

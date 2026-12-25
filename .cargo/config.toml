@@ -1,0 +1,4 @@
+# AVX2-era baseline (Haswell / Zen or newer). The engine needs popcnt/bmi2/avx2
+# for speed; remove this file to build for older CPUs (a scalar NNUE path is kept).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

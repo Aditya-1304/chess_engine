@@ -1,210 +1,186 @@
-/*This file implemets a thread safe Transposition Table */
-use crate::board::ZHash;
+//! Lock-free shared transposition table.
 use crate::moves::Move;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TTFlag {
-    Exact,
-    Alpha, // upper bound
-    Beta,  // lower bound
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Bound {
+    None = 0,
+    /// The true score is at most the stored one (fail low).
+    Upper = 1,
+    /// The true score is at least the stored one (fail high).
+    Lower = 2,
+    Exact = 3,
 }
 
-/// Atomic TT Entry using two AtomicU64s
-/// Data1: key (64 bits)
-/// Data2: move(16) | score(16) | depth(8) | generation(8) | flag(8) | padding(8)
-#[repr(C, align(16))]
-pub struct AtomicTTEntry {
+impl Bound {
+    #[inline(always)]
+    pub fn is_lower(self) -> bool {
+        self as u8 & 2 != 0
+    }
+    #[inline(always)]
+    pub fn is_upper(self) -> bool {
+        self as u8 & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TTData {
+    pub mv: Move,
+    pub score: i32,
+    /// Uncorrected static evaluation, or `search::NONE`.
+    pub eval: i32,
+    pub depth: i32,
+    pub bound: Bound,
+    pub pv: bool,
+}
+
+/// `data`: move 16 | score 16 | eval 16 | depth 8 | generation 5, pv 1, bound 2.
+/// `key` holds hash ^ data, so an entry torn by a concurrent write from another
+/// thread fails verification instead of returning a mix of two positions.
+#[repr(C)]
+struct Entry {
     key: AtomicU64,
     data: AtomicU64,
 }
 
-impl AtomicTTEntry {
-    pub fn new() -> Self {
-        Self {
-            key: AtomicU64::new(0),
-            data: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    fn pack_data(mv: u16, score: i16, depth: u8, generation: u8, flag: u8) -> u64 {
-        (mv as u64)
-            | ((score as u16 as u64) << 16)
-            | ((depth as u64) << 32)
-            | ((generation as u64) << 40)
-            | ((flag as u64) << 48)
-    }
-
-    #[inline]
-    fn unpack_data(data: u64) -> (u16, i16, u8, u8, u8) {
-        let mv = data as u16;
-        let score = (data >> 16) as u16 as i16;
-        let depth = (data >> 32) as u8;
-        let generation = (data >> 40) as u8;
-        let flag = (data >> 48) as u8;
-        (mv, score, depth, generation, flag)
-    }
-
-    pub fn read(&self) -> Option<(ZHash, u16, i16, u8, u8, u8)> {
-        let key = self.key.load(Ordering::Acquire);
-        let data = self.data.load(Ordering::Relaxed);
-
-        if key == 0 {
-            return None;
-        }
-
-        let (mv, score, depth, generation, flag) = Self::unpack_data(data);
-        Some((key, mv, score, depth, generation, flag))
-    }
-
-    pub fn write(&self, key: ZHash, mv: u16, score: i16, depth: u8, generation: u8, flag: u8) {
-        let data = Self::pack_data(mv, score, depth, generation, flag);
-        self.data.store(data, Ordering::Relaxed);
-        self.key.store(key, Ordering::Release);
-    }
-}
-
-/// 64-byte aligned cluster with 4 entries
 #[repr(C, align(64))]
-pub struct AtomicCluster {
-    pub entries: [AtomicTTEntry; 4],
-}
+struct Cluster([Entry; 4]);
 
-impl AtomicCluster {
-    pub fn new() -> Self {
-        Self {
-            entries: [
-                AtomicTTEntry::new(),
-                AtomicTTEntry::new(),
-                AtomicTTEntry::new(),
-                AtomicTTEntry::new(),
-            ],
-        }
-    }
-}
+const GENERATIONS: u8 = 32;
 
 pub struct TranspositionTable {
-    table: Vec<AtomicCluster>,
-    size: usize,
-    pub generation: AtomicU8,
+    table: Vec<Cluster>,
+    generation: AtomicU8,
 }
 
-unsafe impl Send for TranspositionTable {}
-unsafe impl Sync for TranspositionTable {}
+#[inline(always)]
+fn age(data: u64, generation: u8) -> i32 {
+    ((GENERATIONS + generation - (data >> 59) as u8) % GENERATIONS) as i32
+}
+
+#[inline(always)]
+fn depth_of(data: u64) -> i32 {
+    (data >> 48) as u8 as i32
+}
 
 impl TranspositionTable {
-    pub fn new(mb_size: usize) -> Self {
-        let cluster_size = std::mem::size_of::<AtomicCluster>();
-        let size = (mb_size * 1024 * 1024) / cluster_size;
-        let size = size.next_power_of_two();
+    pub fn new(mb: usize) -> Self {
+        let clusters = (mb.max(1) << 20) / std::mem::size_of::<Cluster>();
+        // SAFETY: all-zero is a valid Cluster. Zeroed pages are mapped lazily, so
+        // large tables are created instantly.
+        let table = unsafe {
+            let mut b = Box::<[Cluster]>::new_zeroed_slice(clusters).assume_init().into_vec();
+            b.shrink_to_fit();
+            b
+        };
+        Self { table, generation: AtomicU8::new(0) }
+    }
 
-        let mut table = Vec::with_capacity(size);
-        for _ in 0..size {
-            table.push(AtomicCluster::new());
-        }
+    #[inline(always)]
+    fn cluster(&self, hash: u64) -> &Cluster {
+        let i = ((hash as u128 * self.table.len() as u128) >> 64) as usize;
+        // SAFETY: the multiply-shift maps every hash below len().
+        unsafe { self.table.get_unchecked(i) }
+    }
 
-        Self {
-            table,
-            size,
-            generation: AtomicU8::new(0),
+    #[inline(always)]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            _mm_prefetch(self.cluster(hash) as *const _ as *const i8, _MM_HINT_T0);
         }
     }
 
     pub fn new_search(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.store((self.generation.load(Relaxed) + 1) % GENERATIONS, Relaxed);
     }
 
-    pub fn probe(&self, key: ZHash) -> Option<(Move, i32, u8, TTFlag)> {
-        let index = (key as usize) & (self.size - 1);
-        let cluster = &self.table[index];
-
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            _mm_prefetch(cluster as *const _ as *const i8, _MM_HINT_T0);
-        }
-
-        for i in 0..4 {
-            if let Some((stored_key, mv, score, depth, _gen, flag_u8)) = cluster.entries[i].read() {
-                if stored_key == key {
-                    let flag = match flag_u8 {
-                        0 => TTFlag::Exact,
-                        1 => TTFlag::Alpha,
-                        _ => TTFlag::Beta,
-                    };
-                    return Some((mv, score as i32, depth, flag));
-                }
+    #[inline]
+    pub fn probe(&self, hash: u64) -> Option<TTData> {
+        for e in &self.cluster(hash).0 {
+            let data = e.data.load(Relaxed);
+            if e.key.load(Relaxed) ^ data == hash && data != 0 {
+                return Some(TTData {
+                    mv: data as u16,
+                    score: (data >> 16) as i16 as i32,
+                    eval: (data >> 32) as i16 as i32,
+                    depth: depth_of(data),
+                    bound: match data >> 56 & 3 {
+                        0 => Bound::None,
+                        1 => Bound::Upper,
+                        2 => Bound::Lower,
+                        _ => Bound::Exact,
+                    },
+                    pv: data >> 58 & 1 != 0,
+                });
             }
         }
-
         None
     }
 
-    pub fn store(&self, key: ZHash, move_best: Option<Move>, score: i32, depth: u8, flag: TTFlag) {
-        let index = (key as usize) & (self.size - 1);
-        let cluster = &self.table[index];
-        let generation = self.generation.load(Ordering::Relaxed);
-
-        let move_u16 = move_best.unwrap_or(0);
-        let score_i16 = score.clamp(-32000, 32000) as i16;
-        let flag_u8 = flag as u8;
-
-        let mut replace_idx = 0;
-        let mut found = false;
-        let mut worst_score = i32::MIN;
-
-        for i in 0..4 {
-            if let Some((stored_key, _stored_mv, _, stored_depth, stored_gen, _)) =
-                cluster.entries[i].read()
-            {
-                if stored_key == key {
-                    replace_idx = i;
-                    found = true;
-                    break;
-                }
-
-                // Replacement scoring: prefer old generation, then shallow depth
-                let mut entry_score = 0i32;
-                if stored_gen != generation {
-                    entry_score += 1000;
-                }
-                entry_score += 256 - stored_depth as i32;
-
-                if entry_score > worst_score {
-                    worst_score = entry_score;
-                    replace_idx = i;
-                }
-            } else {
-                // Empty slot
-                replace_idx = i;
+    pub fn store(&self, hash: u64, mut d: TTData) {
+        let generation = self.generation.load(Relaxed);
+        let cluster = self.cluster(hash);
+        let mut slot = &cluster.0[0];
+        let mut worst = i32::MAX;
+        for e in &cluster.0 {
+            let data = e.data.load(Relaxed);
+            if data == 0 {
+                slot = e;
                 break;
             }
-        }
-
-        // Preserve existing move if we're storing a fail-low without a move
-        let final_move = if found && move_u16 == 0 {
-            if let Some((_, stored_mv, _, _, _, _)) = cluster.entries[replace_idx].read() {
-                stored_mv
-            } else {
-                move_u16
+            if e.key.load(Relaxed) ^ data == hash {
+                if d.mv == 0 {
+                    d.mv = data as u16;
+                }
+                // Keep a clearly deeper result for the same position.
+                if d.bound != Bound::Exact
+                    && age(data, generation) == 0
+                    && d.depth + 4 + 2 * (d.pv as i32) <= depth_of(data)
+                {
+                    return;
+                }
+                slot = e;
+                break;
             }
-        } else {
-            move_u16
-        };
-
-        cluster.entries[replace_idx].write(key, final_move, score_i16, depth, generation, flag_u8);
+            let worth = depth_of(data) - 8 * age(data, generation);
+            if worth < worst {
+                worst = worth;
+                slot = e;
+            }
+        }
+        let data = d.mv as u64
+            | (d.score as i16 as u16 as u64) << 16
+            | (d.eval as i16 as u16 as u64) << 32
+            | (d.depth.clamp(0, 255) as u64) << 48
+            | (d.bound as u64) << 56
+            | (d.pv as u64) << 58
+            | (generation as u64) << 59;
+        slot.key.store(hash ^ data, Relaxed);
+        slot.data.store(data, Relaxed);
     }
 
     pub fn clear(&self) {
-        for cluster in &self.table {
-            for entry in &cluster.entries {
-                entry.key.store(0, Ordering::Relaxed);
-                entry.data.store(0, Ordering::Relaxed);
-            }
+        for e in self.table.iter().flat_map(|c| &c.0) {
+            e.key.store(0, Relaxed);
+            e.data.store(0, Relaxed);
         }
-        self.generation.store(0, Ordering::Relaxed);
+        self.generation.store(0, Relaxed);
+    }
+
+    /// Permille of sampled entries written during the current search.
+    pub fn hashfull(&self) -> usize {
+        let g = self.generation.load(Relaxed);
+        self.table
+            .iter()
+            .take(250)
+            .flat_map(|c| &c.0)
+            .filter(|e| {
+                let d = e.data.load(Relaxed);
+                d != 0 && age(d, g) == 0
+            })
+            .count()
     }
 }

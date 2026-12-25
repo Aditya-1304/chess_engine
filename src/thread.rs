@@ -1,99 +1,121 @@
+//! Lazy SMP: all threads search the same root and share the transposition table.
 use crate::board::Board;
-use crate::moves::Move;
-use crate::search::SearchThread;
+use crate::search::{SearchResult, SearchThread, WIN_BOUND};
+use crate::timeman::TimeManager;
 use crate::tt::TranspositionTable;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::thread;
 
-#[repr(C, align(64))]
-pub struct SharedState {
-    pub tt: TranspositionTable,
-    pub stop: AtomicBool,
-    pub _padding: [u8; 56],
-    pub nodes: AtomicU64,
+/// Keeps independently written fields on separate cache lines.
+#[repr(align(128))]
+pub struct Padded<T>(T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
-impl SharedState {
-    pub fn new(tt_size_mb: usize) -> Self {
-        Self {
-            tt: TranspositionTable::new(tt_size_mb),
-            stop: AtomicBool::new(false),
-            _padding: [0; 56],
-            nodes: AtomicU64::new(0),
-        }
-    }
+pub struct SharedState {
+    pub tt: TranspositionTable,
+    pub stop: Arc<AtomicBool>,
+    pub nodes: Padded<AtomicU64>,
 }
 
 pub struct ThreadPool {
     pub shared: Arc<SharedState>,
-    pub num_threads: usize,
+    threads: Vec<SearchThread>,
+    hash_mb: usize,
 }
 
 impl ThreadPool {
-    pub fn new(num_threads: usize, tt_size_mb: usize) -> Self {
-        Self {
-            shared: Arc::new(SharedState::new(tt_size_mb)),
-            num_threads,
-        }
+    /// `stop` is shared with the UCI input loop.
+    pub fn new(threads: usize, hash_mb: usize, stop: Arc<AtomicBool>) -> Self {
+        let shared = Arc::new(SharedState {
+            tt: TranspositionTable::new(hash_mb),
+            stop,
+            nodes: Padded(AtomicU64::new(0)),
+        });
+        let threads = (0..threads).map(|id| SearchThread::new(id, Arc::clone(&shared))).collect();
+        ThreadPool { shared, threads, hash_mb }
     }
 
-    pub fn search(
-        &self,
-        board: &mut Board, 
-        depth: u8,
-        time_soft_limit: u128,
-        time_hard_limit: u128,
-    ) -> (i32, Option<Move>) {
-        // Reset shared state
-        self.shared.stop.store(false, Ordering::SeqCst);
-        self.shared.nodes.store(0, Ordering::Relaxed);
+    pub fn resize(&mut self, threads: usize, hash_mb: usize) {
+        if threads == self.threads.len() && hash_mb == self.hash_mb {
+            return;
+        }
+        let stop = Arc::clone(&self.shared.stop);
+        // Free the old table first so both never exist at once.
+        self.threads.clear();
+        self.shared = Arc::new(SharedState {
+            tt: TranspositionTable::new(1),
+            stop: Arc::clone(&stop),
+            nodes: Padded(AtomicU64::new(0)),
+        });
+        *self = ThreadPool::new(threads, hash_mb, stop);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.threads.len()
+    }
+
+    pub fn hash_mb(&self) -> usize {
+        self.hash_mb
+    }
+
+    pub fn search(&mut self, board: &Board, depth: i32, tm: TimeManager, silent: bool) -> SearchResult {
+        self.shared.nodes.store(0, Relaxed);
         self.shared.tt.new_search();
-
-        let mut handles = Vec::with_capacity(self.num_threads);
-
-        // Spawn helper threads first (they will search until stopped)
-        for thread_id in 1..self.num_threads {
-            let shared = Arc::clone(&self.shared);
-            let mut board_clone = board.clone_for_search();
-
-            let handle = thread::spawn(move || {
-                let mut search_thread = SearchThread::new(thread_id, shared, false);
-                search_thread.time_soft_limit = u128::MAX;
-                search_thread.time_hard_limit = u128::MAX;
-                search_thread.search(&mut board_clone, depth)
-            });
-
-            handles.push(handle);
+        for t in &mut self.threads {
+            t.tm = tm.clone();
+            t.silent = silent;
         }
+        let stop = Arc::clone(&self.shared.stop);
+        let results: Vec<SearchResult> = std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .threads
+                .iter_mut()
+                .map(|t| {
+                    let mut b = board.clone();
+                    let stop = &stop;
+                    std::thread::Builder::new()
+                        .stack_size(16 << 20)
+                        .spawn_scoped(s, move || {
+                            let r = t.think(&mut b, depth);
+                            if t.id == 0 {
+                                stop.store(true, Relaxed);
+                            }
+                            r
+                        })
+                        .expect("failed to spawn search thread")
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
+        });
 
-        // Main thread searches directly on the board (no clone needed)
-        let mut main_search = SearchThread::new(0, Arc::clone(&self.shared), true);
-        main_search.time_soft_limit = time_soft_limit;
-        main_search.time_hard_limit = time_hard_limit;
-        
-        let result = main_search.search(board, depth);  // No clone!
-
-        // Main thread finished - stop all helper threads
-        self.shared.stop.store(true, Ordering::SeqCst);
-
-        // Now wait for helpers to finish
-        for handle in handles {
-            let _ = handle.join();
+        // Prefer a helper only if it is at least as deep and more optimistic,
+        // or found a proven win the main thread did not.
+        let mut best = 0;
+        for i in 1..results.len() {
+            let (a, r) = (&results[best], &results[i]);
+            if (r.depth >= a.depth && r.score > a.score && r.depth > 0)
+                || (r.score >= WIN_BOUND && r.score > a.score)
+            {
+                best = i;
+            }
         }
-
-        result
+        results.into_iter().nth(best).unwrap()
     }
 
-    pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-    }
-
-    pub fn clear(&self) {
+    pub fn clear(&mut self) {
         self.shared.tt.clear();
+        for t in &mut self.threads {
+            t.hist = crate::history::Histories::new();
+        }
     }
 
     pub fn total_nodes(&self) -> u64 {
-        self.shared.nodes.load(Ordering::Relaxed)
+        self.shared.nodes.load(Relaxed)
     }
 }

@@ -1,31 +1,20 @@
 use chess_engine::{
-    board::Board,
-    movegen,
-    moves::{self, Move},
-    nnue,
-    thread::ThreadPool,
-    types::PieceType,
-    uci,
+    bench, board::Board, movegen, moves, nnue, search::format_score, thread::ThreadPool,
+    timeman::TimeManager, uci, START_FEN,
 };
 use std::env;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
-
-const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 fn main() {
     movegen::init();
 
-    println!("Loading NNUE...");
-    match nnue::Network::load("nn-62ef826d1a6d.nnue") {
+    match nnue::Network::load(&chess_engine::find_resource("nn-62ef826d1a6d.nnue")) {
         Ok(net) => {
             nnue::NETWORK.set(net).ok();
-            nnue::init_cpu_features();
-            println!("NNUE loaded successfully!");
-            println!("NNUE enabled: {}", nnue::is_enabled());  
         }
         Err(e) => {
-            println!("Warning: Could not load NNUE: {}", e);
-            println!("Falling back to classical evaluation.");
+            println!("info string WARNING: nn-62ef826d1a6d.nnue not loaded ({e}); using weak classical evaluation");
         }
     }
 
@@ -38,6 +27,7 @@ fn main() {
         "uci" => {
             uci::main_loop();
         }
+        "bench" => bench::run(args.get(2).and_then(|d| d.parse().ok()).unwrap_or(13)),
         "--fen" => {
             if args.len() > 2 {
                 let fen = &args[2];
@@ -105,91 +95,23 @@ fn run_perft(board: &mut Board, depth: u8) {
 }
 
 fn run_search(board: &mut Board, depth: u8) {
-    println!("Searching depth {}...", depth);
     println!("{}", board);
-
-    // Get number of threads
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(1))
-        .unwrap_or(1);
-
-    // let num_threads = 1;
-
-    println!("Using {} threads", num_threads);
-
-    let thread_pool = ThreadPool::new(num_threads, 128); // 128MB TT
-    let start = Instant::now();
-
-    // Search with no time limit (infinite time)
-    let (score, best_move) = thread_pool.search(board, depth, u128::MAX, u128::MAX);
-
-    let duration = start.elapsed();
-    let seconds = duration.as_secs_f64();
-    let total_nodes = thread_pool.total_nodes();
-    let nps = if seconds > 0.0 {
-        (total_nodes as f64 / seconds) as u64
-    } else {
-        0
-    };
-
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+    let mut pool = ThreadPool::new(threads, 128, Arc::new(AtomicBool::new(false)));
+    let r = pool.search(board, depth as i32, TimeManager::unlimited(), false);
     println!("-----------------------------");
-    if let Some(m) = best_move {
-        println!("Best Move: {}", format_move(m));
-    } else {
-        println!("Best Move: None (Stalemate/Checkmate)");
+    match r.pv.first() {
+        Some(&m) => println!("Best Move: {}", moves::format(m)),
+        None => println!("Best Move: None (Stalemate/Checkmate)"),
     }
-
-    // Pretty print score
-    if score > 30000 {
-        let moves_to_mate = (32000 - score + 1) / 2;
-        println!("Score:     Mate in {}", moves_to_mate);
-    } else if score < -30000 {
-        let moves_to_mate = (32000 + score) / 2;
-        println!("Score:     Mate in -{}", moves_to_mate);
-    } else {
-        println!("Score:     {:.2}", score as f32 / 100.0);
-    }
-
-    println!("Nodes:     {}", total_nodes);
-    println!("Time:      {:.3} s", seconds);
-    println!("NPS:       {}", nps);
-    println!("Threads:   {}", num_threads);
-    println!("-----------------------------");
-}
-
-fn format_move(m: Move) -> String {
-    let from = moves::from_sq(m);
-    let to = moves::to_sq(m);
-
-    let f_file = (from % 8) as u8;
-    let f_rank = (from / 8) as u8;
-    let t_file = (to % 8) as u8;
-    let t_rank = (to / 8) as u8;
-
-    let mut s = format!(
-        "{}{}{}{}",
-        (b'a' + f_file) as char,
-        (b'1' + f_rank) as char,
-        (b'a' + t_file) as char,
-        (b'1' + t_rank) as char
-    );
-
-    if moves::is_promotion(m) {
-        let ch = match moves::promotion_piece(m) {
-            PieceType::Knight => 'n',
-            PieceType::Bishop => 'b',
-            PieceType::Rook => 'r',
-            PieceType::Queen => 'q',
-            _ => 'q',
-        };
-        s.push(ch);
-    }
-    s
+    println!("Score:     {}", format_score(r.score));
+    println!("Threads:   {threads}");
 }
 
 fn print_help() {
     println!("AdityaChess v1.0");
     println!("Commands:");
+    println!("  bench [depth]          : Fixed-depth speed test and search fingerprint");
     println!("  --fen \"<FEN>\"          : Print board from FEN");
     println!("  perft <depth>          : Run perft on starting position");
     println!("  search <depth>         : Run alpha-beta search");

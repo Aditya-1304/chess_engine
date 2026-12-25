@@ -1,287 +1,235 @@
+//! UCI protocol. Input is read on its own thread, so `stop`, `isready` and
+//! `quit` are answered while a search is running.
 use crate::board::Board;
 use crate::book::OpeningBook;
-use crate::moves::{Move, MoveList, format};
-use crate::syzygy::auto_load;
+use crate::moves::{format, from_sq, is_promotion, promotion_piece, to_sq, Move};
+use crate::search::legal_moves;
+use crate::syzygy;
 use crate::thread::ThreadPool;
+use crate::timeman::{Clock, TimeManager};
 use crate::types::Color;
+use crate::START_FEN;
 use std::io::{self, BufRead};
+use std::str::SplitWhitespace;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc};
+
+const DEFAULT_HASH: usize = 128;
+const DEFAULT_OVERHEAD: u64 = 30;
+
+struct Engine {
+    pool: ThreadPool,
+    board: Board,
+    book: OpeningBook,
+    own_book: bool,
+    overhead: u64,
+}
 
 pub fn main_loop() {
-    let stdin = io::stdin();
-    let mut board = Board::default();
-
-    // Default to number of CPUs, capped at reasonable limit
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(1))
-        .unwrap_or(1);
-    // let num_threads = 1;
-
-    let mut thread_pool = ThreadPool::new(num_threads, 128); // 128MB TT
-
-    let mut book = OpeningBook::new("Perfect2023.bin");
-
-    let mut move_overhead: u64 = 0;
-
-    if book.file.is_some() {
-        println!("info string Opening book loaded successfully");
-    } else {
-        println!("info string Warning: book.bin not found");
-    }
-
-    auto_load();
-
-    for line in stdin.lock().lines() {
-        let line = line.unwrap();
-        let cmd = line.trim();
-
-        if cmd == "uci" {
-            println!("id name AdityaChess");
-            println!("id author Aditya");
-            println!(
-                "option name Threads type spin default {} min 1 max 256",
-                num_threads
-            );
-            println!("option name Hash type spin default 128 min 1 max 16384");
-            println!("option name SyzygyPath type string default <empty>");
-            println!("option name Move Overhead type spin default 0 min 0 max 5000");
-            println!("uciok");
-        } else if cmd == "isready" {
-            println!("readyok");
-        } else if cmd.starts_with("setoption") {
-            let cmd_lower = cmd.to_lowercase();
-
-            if cmd_lower.contains("name move overhead") {
-                if let Some(val_part) = cmd.split("value").nth(1) {
-                    if let Ok(val) = val_part.trim().parse::<u64>() {
-                        move_overhead = val;
-                    }
-                }
-            } else if cmd_lower.contains("name threads") {
-                if let Some(val_part) = cmd.split("value").nth(1) {
-                    if let Ok(n) = val_part.trim().parse::<usize>() {
-                        let n = n.max(1).min(256);
-                        thread_pool = ThreadPool::new(n, 128);
-                    }
-                }
-            } else if cmd_lower.contains("name hash") {
-                if let Some(val_part) = cmd.split("value").nth(1) {
-                    if let Ok(mb) = val_part.trim().parse::<usize>() {
-                        let mb = mb.max(1).min(16384);
-                        let threads = thread_pool.num_threads;
-                        thread_pool = ThreadPool::new(threads, mb);
-                    }
-                }
-            } else if cmd_lower.contains("name syzygypath") {
-                if let Some(val_part) = cmd.split("value").nth(1) {
-                    crate::syzygy::init_global_syzygy(val_part.trim());
-                }
-            }
-        } else if cmd == "ucinewgame" {
-            thread_pool.clear();
-        } else if cmd.starts_with("position") {
-            parse_position(cmd, &mut board);
-        } else if cmd.starts_with("go") {
-            parse_go(cmd, &thread_pool, &mut board, &mut book, move_overhead);
-        } else if cmd == "stop" {
-            thread_pool.stop();
-        } else if cmd == "quit" {
-            thread_pool.stop();
-            break;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<String>();
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
+        let mut e = Engine {
+            pool: ThreadPool::new(threads, DEFAULT_HASH, worker_stop),
+            board: Board::from_fen(START_FEN).unwrap(),
+            book: OpeningBook::new(&crate::find_resource("Perfect2023.bin")),
+            own_book: true,
+            overhead: DEFAULT_OVERHEAD,
+        };
+        if e.book.file.is_none() {
+            println!("info string Opening book Perfect2023.bin not found");
         }
-    }
-}
-
-fn parse_position(cmd: &str, board: &mut Board) {
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    let mut moves_idx = 0;
-
-    if parts.len() > 1 {
-        if parts[1] == "startpos" {
-            *board = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
-                .unwrap();
-            moves_idx = 2;
-        } else if parts[1] == "fen" {
-            let mut fen = String::new();
-            let mut i = 2;
-            while i < parts.len() && parts[i] != "moves" {
-                fen.push_str(parts[i]);
-                fen.push(' ');
-                i += 1;
-            }
-            if let Ok(b) = Board::from_fen(fen.trim()) {
-                *board = b;
-            }
-            moves_idx = i;
+        syzygy::auto_load();
+        while let Ok(line) = rx.recv() {
+            e.handle(&line);
         }
-    }
+    });
 
-    if moves_idx < parts.len() && parts[moves_idx] == "moves" {
-        for i in (moves_idx + 1)..parts.len() {
-            let move_str = parts[i];
-            let m = parse_move(board, move_str);
-            if m != 0 {
-                board.make_move(m);
+    // Searches started but not yet stopped by the user: `go` clears the flag
+    // here, in input order, so a `stop` right after it is never lost.
+    let mut pending_quit = false;
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        match line.split_whitespace().next() {
+            Some("quit") => {
+                pending_quit = true;
+                break;
             }
-        }
-    }
-}
-
-fn parse_move(board: &Board, move_str: &str) -> Move {
-    let mut move_list = MoveList::new();
-    board.generate_pseudo_legal_moves(&mut move_list);
-    for &m in move_list.iter() {
-        if format(m) == move_str {
-            return m;
-        }
-    }
-    0
-}
-
-fn parse_go(
-    cmd: &str,
-    thread_pool: &ThreadPool,
-    board: &mut Board,
-    book: &mut OpeningBook,
-    move_overhead: u64,
-) {
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    let mut depth = 64u8;
-    let mut wtime: u64 = 0;
-    let mut btime: u64 = 0;
-    let mut winc: u64 = 0;
-    let mut binc: u64 = 0;
-    let mut movetime: u64 = 0;
-    let mut movestogo = None;
-    let mut i = 1;
-
-    while i < parts.len() {
-        match parts[i] {
-            "depth" => {
-                if i + 1 < parts.len() {
-                    depth = parts[i + 1].parse().unwrap_or(64);
-                    i += 1;
-                }
+            Some("stop") => {
+                stop.store(true, Relaxed);
+                continue;
             }
-            "wtime" => {
-                if i + 1 < parts.len() {
-                    wtime = parts[i + 1].parse().unwrap_or(0);
-                    i += 1;
-                }
+            Some("isready") if crate::SEARCHING.load(Relaxed) => {
+                println!("readyok");
+                continue;
             }
-            "btime" => {
-                if i + 1 < parts.len() {
-                    btime = parts[i + 1].parse().unwrap_or(0);
-                    i += 1;
-                }
-            }
-            "winc" => {
-                if i + 1 < parts.len() {
-                    winc = parts[i + 1].parse().unwrap_or(0);
-                    i += 1;
-                }
-            }
-            "binc" => {
-                if i + 1 < parts.len() {
-                    binc = parts[i + 1].parse().unwrap_or(0);
-                    i += 1;
-                }
-            }
-            "movetime" => {
-                if i + 1 < parts.len() {
-                    movetime = parts[i + 1].parse().unwrap_or(0);
-                    i += 1;
-                }
-            }
-            "movestogo" => {
-                if i + 1 < parts.len() {
-                    movestogo = Some(parts[i + 1].parse().unwrap_or(25));
-                    i += 1;
-                }
-            }
-            "infinite" => {
-                depth = 64;
+            Some("go") => {
+                stop.store(false, Relaxed);
+                crate::SEARCHING.store(true, Relaxed);
             }
             _ => {}
         }
-        i += 1;
+        if tx.send(line).is_err() {
+            break;
+        }
+    }
+    if pending_quit {
+        stop.store(true, Relaxed);
+    }
+    // On plain end-of-input (piped commands) queued searches finish normally.
+    drop(tx);
+    let _ = worker.join();
+}
+
+impl Engine {
+    fn handle(&mut self, line: &str) {
+        let mut t = line.split_whitespace();
+        match t.next() {
+            Some("uci") => {
+                println!("id name AdityaChess {}", env!("CARGO_PKG_VERSION"));
+                println!("id author Aditya");
+                println!("option name Threads type spin default {} min 1 max 256", self.pool.num_threads());
+                println!("option name Hash type spin default {DEFAULT_HASH} min 1 max 65536");
+                println!("option name Clear Hash type button");
+                println!("option name OwnBook type check default true");
+                println!("option name SyzygyPath type string default <empty>");
+                println!("option name Move Overhead type spin default {DEFAULT_OVERHEAD} min 0 max 5000");
+                println!("uciok");
+            }
+            Some("isready") => println!("readyok"),
+            Some("setoption") => self.set_option(line),
+            Some("ucinewgame") => self.pool.clear(),
+            Some("position") => self.position(t),
+            Some("go") => {
+                self.go(t);
+                crate::SEARCHING.store(false, Relaxed);
+            }
+            Some("bench") => crate::bench::run(t.next().and_then(|d| d.parse().ok()).unwrap_or(13)),
+            Some("d") => println!("{}{}", self.board, self.board.to_fen()),
+            Some("eval") => println!("{}", crate::eval::evaluate(&mut self.board)),
+            _ => {}
+        }
     }
 
-    // Check book first
-    if let Some(book_move) = book.get_move(board.zobrist_hash) {
-        let mut move_list = MoveList::new();
-        board.generate_pseudo_legal_moves(&mut move_list);
-        for &m in move_list.iter() {
-            if crate::moves::from_sq(m) == crate::moves::from_sq(book_move)
-                && crate::moves::to_sq(m) == crate::moves::to_sq(book_move)
-            {
+    fn set_option(&mut self, line: &str) {
+        let Some((_, rest)) = line.split_once("name ") else { return };
+        let (name, value) = match rest.split_once(" value") {
+            Some((n, v)) => (n.trim(), v.trim()),
+            None => (rest.trim(), ""),
+        };
+        let number = value.parse::<usize>().ok();
+        match (name.to_ascii_lowercase().as_str(), number) {
+            ("threads", Some(n)) => self.pool.resize(n.clamp(1, 256), self.pool.hash_mb()),
+            ("hash", Some(n)) => self.pool.resize(self.pool.num_threads(), n.clamp(1, 65536)),
+            ("clear hash", _) => self.pool.clear(),
+            ("ownbook", _) => self.own_book = value.eq_ignore_ascii_case("true"),
+            ("move overhead", Some(n)) => self.overhead = n.min(5000) as u64,
+            ("syzygypath", _) if !value.is_empty() && value != "<empty>" => syzygy::init_global_syzygy(value),
+            _ => {}
+        }
+    }
+
+    fn position(&mut self, mut t: SplitWhitespace) {
+        let mut board = match t.next() {
+            Some("startpos") => {
+                let _ = t.next(); // "moves"
+                Board::from_fen(START_FEN)
+            }
+            Some("fen") => {
+                let fen: Vec<&str> = t.by_ref().take_while(|&w| w != "moves").collect();
+                Board::from_fen(&fen.join(" "))
+            }
+            _ => return,
+        };
+        match &mut board {
+            Ok(b) => {
+                for s in t {
+                    let Some(m) = legal_moves(b).into_iter().find(|&m| format(m) == s) else {
+                        println!("info string Ignoring illegal move {s} and everything after it");
+                        break;
+                    };
+                    b.make_move(m);
+                }
+            }
+            Err(e) => {
+                println!("info string {e}");
+                return;
+            }
+        }
+        self.board = board.unwrap();
+        self.board.nnue.reset();
+    }
+
+    fn go(&mut self, mut t: SplitWhitespace) {
+        let mut clock = Clock::default();
+        let mut depth = i32::MAX;
+        let mut analysis = false;
+        let white = self.board.side_to_move == Color::White;
+        while let Some(key) = t.next() {
+            if key == "infinite" {
+                analysis = true;
+                continue;
+            }
+            // Clocks can go negative in some GUIs; treat that as (almost) no time.
+            let value = |t: &mut SplitWhitespace| t.next().and_then(|v| v.parse::<i64>().ok()).map(|v| v.max(0) as u64);
+            match key {
+                "depth" => depth = value(&mut t).map_or(i32::MAX, |d| d.clamp(1, 1000) as i32),
+                "wtime" if white => clock.time = value(&mut t),
+                "btime" if !white => clock.time = value(&mut t),
+                "winc" if white => clock.inc = value(&mut t).unwrap_or(0),
+                "binc" if !white => clock.inc = value(&mut t).unwrap_or(0),
+                "movestogo" => clock.moves_to_go = value(&mut t),
+                "movetime" => clock.move_time = value(&mut t),
+                "nodes" => clock.nodes = value(&mut t),
+                _ => {}
+            }
+        }
+
+        if self.own_book && !analysis {
+            if let Some(m) = self.book_move() {
+                println!("info string Book move");
                 println!("bestmove {}", format(m));
                 return;
             }
         }
-    }
-
-    let safety_margin = 50_u64;
-    let time_limit: u64;
-    let hard_limit: u64;
-
-    if movetime > 0 {
-        let spendable = movetime
-            .saturating_sub(move_overhead)
-            .saturating_sub(safety_margin);
-        time_limit = spendable.max(5).min(movetime.saturating_sub(1).max(1));
-        hard_limit = movetime
-            .saturating_sub(5)
-            .max(time_limit + 10)
-            .min(movetime);
-    } else if wtime > 0 || btime > 0 {
-        let (time_left, inc) = if board.side_to_move == Color::White {
-            (wtime, winc)
-        } else {
-            (btime, binc)
-        };
-
-        let real_time_left = time_left.saturating_sub(move_overhead);
-        let usable = real_time_left.saturating_sub(safety_margin);
-
-        if usable == 0 {
-            if inc == 0 {
-                time_limit = 500;
-                hard_limit = 800;
-            } else {
-                let inc_budget = inc.saturating_sub(safety_margin / 2).max(50);
-                time_limit = inc_budget.min(inc);
-                hard_limit = (inc_budget + safety_margin).max(time_limit + 50).min(inc);
+        if !analysis {
+            if let Some((m, wdl)) = syzygy::root_move(&mut self.board) {
+                println!("info depth 1 score cp {} pv {}", wdl * 20000, format(m));
+                println!("bestmove {}", format(m));
+                return;
             }
-        } else {
-            let mtg = movestogo.unwrap_or(40).max(1) as u64;
-            let base = usable / mtg;
-            let inc_bonus = inc.saturating_mul(3) / 4;
-            let mut tl = base.saturating_add(inc_bonus).max(50);
-
-            if movestogo.is_none() {
-                let greedy = usable / 5 + inc / 2;
-                tl = tl.min(greedy);
-            }
-
-            time_limit = tl.min(usable);
-            hard_limit = (tl * 3 / 2 + safety_margin).min(
-                real_time_left
-                    .saturating_sub(safety_margin / 2)
-                    .max(tl + 50),
-            );
         }
-    } else {
-        // Infinite search or depth-only
-        time_limit = u64::MAX;
-        hard_limit = u64::MAX;
+
+        let tm = TimeManager::new(&clock, self.overhead);
+        let r = self.pool.search(&self.board, depth, tm, false);
+        // `go infinite` must not answer before `stop`.
+        while analysis && !self.pool.shared.stop.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match r.pv.first() {
+            Some(&m) => println!("bestmove {}", format(m)),
+            None => println!("bestmove 0000"),
+        }
     }
 
-    let (_score, best_move) =
-        thread_pool.search(board, depth, time_limit as u128, hard_limit as u128);
-
-    if let Some(m) = best_move {
-        println!("bestmove {}", format(m));
-    } else {
-        println!("bestmove 0000");
+    fn book_move(&mut self) -> Option<Move> {
+        let bm = self.book.get_move(self.board.zobrist_hash)?;
+        legal_moves(&mut self.board).into_iter().find(|&m| {
+            // Polyglot encodes castling as king-takes-rook.
+            let castle = matches!(crate::moves::flag(m), crate::moves::KING_CASTLE_FLAG | crate::moves::QUEEN_CASTLE_FLAG);
+            let to = match (castle, to_sq(m)) {
+                (true, 6) => 7,
+                (true, 2) => 0,
+                (true, 62) => 63,
+                (true, 58) => 56,
+                (_, to) => to,
+            };
+            from_sq(m) == from_sq(bm)
+                && (to == to_sq(bm) || to_sq(m) == to_sq(bm))
+                && is_promotion(m) == is_promotion(bm)
+                && (!is_promotion(m) || promotion_piece(m) == promotion_piece(bm))
+        })
     }
 }

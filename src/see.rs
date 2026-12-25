@@ -1,171 +1,157 @@
+//! Static exchange evaluation.
 use crate::board::Board;
-use crate::moves::{self, Move};
-use crate::types::{Color, PieceType, Square};
 use crate::movegen;
+use crate::moves::{self, Move};
+use crate::types::PieceType;
 
-pub fn see(board: &Board, m: Move) -> i32 {
-    let from = moves::from_sq(m);
-    let to = moves::to_sq(m);
-    
-    let mut gain = [0i32; 32];
-    let mut d = 0;
-    
-    let mut from_set = 1u64 << from;
-    let mut occ = board.occupancy[2];
+/// Exchange values, on the same scale as the network output.
+pub const PIECE_VALUE: [i32; 6] = [208, 781, 825, 1276, 2538, 0];
 
-    let mut side = board.side_to_move;
-    
-    let att_pt = board.piece_type_on(from).unwrap();
-    let victim_pt = board.piece_type_on(to);
-    
-    gain[d] = if let Some(pt) = victim_pt {
-        piece_value(pt)
+/// Value of whatever `m` captures, plus the promotion gain.
+#[inline(always)]
+pub fn gain(board: &Board, m: Move) -> i32 {
+    let mut v = if moves::flag(m) == moves::EN_PASSANT_CAPTURE_FLAG {
+        PIECE_VALUE[0]
+    } else if moves::is_capture(m) {
+        PIECE_VALUE[board.piece_type_on_unchecked(moves::to_sq(m)) as usize]
     } else {
         0
     };
-    
-    let mut current_attacker_value = piece_value(att_pt);
-    
+    if moves::is_promotion(m) {
+        v += PIECE_VALUE[moves::promotion_piece(m) as usize] - PIECE_VALUE[0];
+    }
+    v
+}
+
+/// Whether the capture sequence started by `m` nets at least `threshold` with
+/// best play from both sides. Pins are ignored.
+pub fn see_ge(board: &Board, m: Move, threshold: i32) -> bool {
+    let (from, to) = (moves::from_sq(m), moves::to_sq(m));
+    let mut swap = gain(board, m) - threshold;
+    if swap < 0 {
+        return false;
+    }
+    let moved = if moves::is_promotion(m) { moves::promotion_piece(m) } else { board.piece_type_on_unchecked(from) };
+    // A king can only capture if nothing can recapture, which move legality covers.
+    swap = PIECE_VALUE[moved as usize] - swap;
+    if swap <= 0 {
+        return true;
+    }
+
+    let mut occ = board.occupancy[2] & !(1 << from) | 1 << to;
+    if moves::flag(m) == moves::EN_PASSANT_CAPTURE_FLAG {
+        occ &= !(1u64 << (to ^ 8));
+    }
+    let by_type = |pt: PieceType| board.pieces[pt as usize][0] | board.pieces[pt as usize][1];
+    let diagonal = by_type(PieceType::Bishop) | by_type(PieceType::Queen);
+    let straight = by_type(PieceType::Rook) | by_type(PieceType::Queen);
+    let pawns = board.pieces[PieceType::Pawn as usize];
+    use crate::types::Color::{Black, White};
+    let mut attackers = movegen::pawn_attacks(Black, to) & pawns[0]
+        | movegen::pawn_attacks(White, to) & pawns[1]
+        | movegen::knight_attacks(to) & by_type(PieceType::Knight)
+        | movegen::king_attacks(to) & by_type(PieceType::King)
+        | movegen::get_bishop_attacks(to, occ) & diagonal
+        | movegen::get_rook_attacks(to, occ) & straight;
+
+    let mut side = board.side_to_move;
+    let mut winning = true;
     loop {
-        d += 1;
-        gain[d] = current_attacker_value - gain[d - 1];
-        
-        if std::cmp::max(-gain[d - 1], gain[d]) < 0 {
-            break;
+        side = side.flip();
+        attackers &= occ;
+        let ours = attackers & board.occupancy[side as usize];
+        if ours == 0 {
+            return winning;
         }
-        
-        occ ^= from_set;
-        
-        side = if side == Color::White { Color::Black } else { Color::White };
-        
-        let mut next_pt = PieceType::Pawn;
-        from_set = get_least_valuable_attacker(board, to, occ, side, &mut next_pt);
-        
-        if from_set == 0 {
-            break;
+        winning = !winning;
+        let mut pt = 0;
+        while ours & board.pieces[pt][side as usize] == 0 {
+            pt += 1;
         }
-        
-        current_attacker_value = piece_value(next_pt);
+        if pt == PieceType::King as usize {
+            // Capturing with the king is illegal if the opponent can still recapture.
+            let recapture = attackers & board.occupancy[side.flip() as usize] != 0;
+            return winning != recapture;
+        }
+        swap = PIECE_VALUE[pt] - swap;
+        if swap < winning as i32 {
+            return winning;
+        }
+        let b = ours & board.pieces[pt][side as usize];
+        occ ^= b & b.wrapping_neg();
+        if matches!(pt, 0 | 2 | 4) {
+            attackers |= movegen::get_bishop_attacks(to, occ) & diagonal;
+        }
+        if matches!(pt, 3 | 4) {
+            attackers |= movegen::get_rook_attacks(to, occ) & straight;
+        }
     }
-    
-    while d > 1 {
-        d -= 1;
-        gain[d - 1] = -std::cmp::max(-gain[d - 1], gain[d]);
-    }
-    
-    gain[0]
-}
-
-fn piece_value(pt: PieceType) -> i32 {
-    match pt {
-        PieceType::Pawn => 100,
-        PieceType::Knight => 320,
-        PieceType::Bishop => 330,
-        PieceType::Rook => 500,
-        PieceType::Queen => 900,
-        PieceType::King => 20000,
-    }
-}
-
-fn get_least_valuable_attacker(
-    board: &Board, 
-    sq: Square, 
-    occ: u64, 
-    side: Color,
-    piece_type: &mut PieceType
-) -> u64 {
-    let them = if side == Color::White { Color::Black } else { Color::White };
-    
-    let pawns = board.pieces[PieceType::Pawn as usize][side as usize] & occ;
-    let pawn_attack_mask = movegen::pawn_attacks(them, sq);
-    let attackers = pawns & pawn_attack_mask;
-    if attackers != 0 {
-        *piece_type = PieceType::Pawn;
-        return attackers & attackers.wrapping_neg(); // LSB
-    }
-
-    let knights = board.pieces[PieceType::Knight as usize][side as usize] & occ;
-    let attackers = knights & movegen::knight_attacks(sq);
-    if attackers != 0 {
-        *piece_type = PieceType::Knight;
-        return attackers & attackers.wrapping_neg();
-    }
-
-    let bishops = board.pieces[PieceType::Bishop as usize][side as usize] & occ;
-    let attackers = bishops & movegen::get_bishop_attacks(sq, occ);
-    if attackers != 0 {
-        *piece_type = PieceType::Bishop;
-        return attackers & attackers.wrapping_neg();
-    }
-
-    let rooks = board.pieces[PieceType::Rook as usize][side as usize] & occ;
-    let attackers = rooks & movegen::get_rook_attacks(sq, occ);
-    if attackers != 0 {
-        *piece_type = PieceType::Rook;
-        return attackers & attackers.wrapping_neg();
-    }
-
-    let queens = board.pieces[PieceType::Queen as usize][side as usize] & occ;
-    let attackers = queens & (movegen::get_bishop_attacks(sq, occ) | movegen::get_rook_attacks(sq, occ));
-    if attackers != 0 {
-        *piece_type = PieceType::Queen;
-        return attackers & attackers.wrapping_neg();
-    }
-
-    let kings = board.pieces[PieceType::King as usize][side as usize] & occ;
-    let attackers = kings & movegen::king_attacks(sq);
-    if attackers != 0 {
-        *piece_type = PieceType::King;
-        return attackers & attackers.wrapping_neg();
-    }
-
-    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::Board;
-    use crate::moves;
-    use crate::movegen;
+
+    /// Exact value by plain recursion on the board: capture with each legal
+    /// attacker on the target square, or stop.
+    fn exact(b: &mut Board, m: Move) -> i32 {
+        fn best_reply(b: &mut Board, to: u8) -> i32 {
+            let mut list = moves::MoveList::new();
+            movegen::generate_noisy(b, &mut list);
+            let mut least = None;
+            for &m in list.iter() {
+                if moves::to_sq(m) != to || !moves::is_capture(m) || moves::is_promotion(m) {
+                    continue;
+                }
+                let attacker = b.piece_type_on_unchecked(moves::from_sq(m)) as u8;
+                b.make_move(m);
+                let ok = attacker != PieceType::King as u8 || !b.was_illegal();
+                b.unmake_move(m);
+                if ok && least.is_none_or(|(a, _)| attacker < a) {
+                    least = Some((attacker, m));
+                }
+            }
+            match least {
+                Some((_, m)) => exact(b, m).max(0),
+                None => 0,
+            }
+        }
+        let g = gain(b, m);
+        b.make_move(m);
+        let v = g - best_reply(b, moves::to_sq(m));
+        b.unmake_move(m);
+        v
+    }
 
     #[test]
-    fn test_see_basic() {
+    fn matches_exact_exchange() {
         movegen::init();
-        
-        let board = Board::from_fen("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1").unwrap();
-        let m = moves::new(28, 35, moves::CAPTURE_FLAG); // e4xd5
-        let see_val = see(&board, m);
-        assert_eq!(see_val, 100, "Undefended pawn capture should be +100");
-    }
-    
-    #[test]
-    fn test_see_defended_piece() {
-        movegen::init();
-        
-        let board = Board::from_fen("4k3/8/4p3/3p4/8/8/3Q4/4K3 w - - 0 1").unwrap();
-        let m = moves::new(11, 35, moves::CAPTURE_FLAG); // Qd2xd5
-        let see_val = see(&board, m);
-        assert!(see_val < 0, "Queen taking defended pawn should be negative, got {}", see_val);
-    }
-    
-    #[test]
-    fn test_see_winning_exchange() {
-        movegen::init();
-        
-        let board = Board::from_fen("4k3/8/3p4/4n3/8/8/4R3/4K3 w - - 0 1").unwrap();
-        let m = moves::new(12, 36, moves::CAPTURE_FLAG); // Re2xe5
-        let see_val = see(&board, m);
-        assert!(see_val < 0, "RxN defended by pawn should be losing, got {}", see_val);
-    }
-    
-    #[test]
-    fn test_see_equal_exchange() {
-        movegen::init();
-    
-        let board = Board::from_fen("4k3/8/8/4n3/8/8/4N3/4K3 w - - 0 1").unwrap();
-        let m = moves::new(12, 36, moves::CAPTURE_FLAG); // Ne2xe5
-        let see_val = see(&board, m);
-        assert_eq!(see_val, 320, "NxN undefended should be +320, got {}", see_val);
+        let mut checked = 0;
+        for fen in [
+            "4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1",
+            "4k3/8/4p3/3p4/8/8/3Q4/4K3 w - - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "1k1r3q/1ppn3p/p4b2/4p3/8/P2N2P1/1PP1R1BP/2K1Q3 w - - 0 1",
+            "r1bq1rk1/ppp1bppp/2n1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 b - - 0 1",
+        ] {
+            let mut b = Board::from_fen(fen).unwrap();
+            let mut list = moves::MoveList::new();
+            b.generate_pseudo_legal_moves(&mut list);
+            for &m in list.iter() {
+                b.make_move(m);
+                let legal = !b.was_illegal();
+                b.unmake_move(m);
+                let castle = matches!(moves::flag(m), moves::KING_CASTLE_FLAG | moves::QUEEN_CASTLE_FLAG);
+                if !legal || castle {
+                    continue;
+                }
+                let v = exact(&mut b, m);
+                assert!(see_ge(&b, m, v), "{fen} {} exact {v}", moves::format(m));
+                assert!(!see_ge(&b, m, v + 1), "{fen} {} exact {v}", moves::format(m));
+                checked += 1;
+            }
+        }
+        assert!(checked > 150);
     }
 }

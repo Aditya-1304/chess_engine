@@ -6,13 +6,11 @@ use crate::board::ZHash;
 
 const ENTRY_SIZE: usize = 16;
 
-#[derive(Debug)]
 struct Entry {
-  key: u64,
   move_raw: u16,
   weight: u16,
-  learn: u32,
 }
+
 pub struct OpeningBook {
   pub file: Option<BufReader<File>>
 }
@@ -30,6 +28,7 @@ impl OpeningBook {
     let file_len = reader.get_ref().metadata().ok()?.len();
     let num_entries = file_len / ENTRY_SIZE as u64;
 
+    if num_entries == 0 { return None; }
     let mut low = 0;
     let mut high = (file_len / ENTRY_SIZE as u64) - 1;
     let mut found_idx = None;
@@ -82,9 +81,8 @@ impl OpeningBook {
 
       let move_raw = u16::from_be_bytes(buf[8..10].try_into().unwrap());
       let weight = u16::from_be_bytes(buf[10..12].try_into().unwrap());
-      let learn = u32::from_be_bytes(buf[12..16].try_into().unwrap());
 
-      entries.push(Entry { key, move_raw, weight, learn});
+      entries.push(Entry { move_raw, weight });
       curr_idx += 1;
     }
 

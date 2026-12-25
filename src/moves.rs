@@ -1,4 +1,5 @@
 use std::fmt;
+use std::mem::MaybeUninit;
 use crate::types::{PieceType, Square};
 /* 
   Bits 0-5 from square (64 squares) 
@@ -64,43 +65,51 @@ pub fn promotion_piece(m: Move) -> PieceType {
   }
 }
 
+/// Captures and queen promotions: the moves quiescence search looks at.
+#[inline(always)]
+pub fn is_noisy(m: Move) -> bool {
+  is_capture(m) || flag(m) == QUEEN_PROMOTION_FLAG
+}
+
 pub struct MoveList {
-  moves: [Move; 256],
+  moves: [MaybeUninit<Move>; 256],
   count: usize,
 }
 
 impl MoveList {
+  #[inline(always)]
   pub fn new() -> Self {
-    MoveList { moves: [0; 256], count: 0 }
+    MoveList { moves: [const { MaybeUninit::uninit() }; 256], count: 0 }
   }
 
+  #[inline(always)]
   pub fn push(&mut self, m: Move) {
-    self.moves[self.count] = m;
-    self.count += 1; 
+    self.moves[self.count].write(m);
+    self.count += 1;
   }
 
   pub fn len(&self) -> usize {
     self.count
   }
 
-  pub fn iter(&self) -> std::slice::Iter<'_,Move> {
-    self.moves[..self.count].iter()
+  pub fn is_empty(&self) -> bool {
+    self.count == 0
   }
 
-  pub fn as_mut_slice(&mut self) -> &mut [Move] {
-    &mut self.moves[..self.count]
+  #[inline(always)]
+  pub fn as_slice(&self) -> &[Move] {
+    // SAFETY: the first `count` elements were written by push().
+    unsafe { std::slice::from_raw_parts(self.moves.as_ptr().cast(), self.count) }
   }
 
-  #[inline]
+  pub fn iter(&self) -> std::slice::Iter<'_, Move> {
+    self.as_slice().iter()
+  }
+
+  #[inline(always)]
   pub fn get(&self, index: usize) -> Move {
-    self.moves[index]
+    self.as_slice()[index]
   }
-  
-  #[inline]
-  pub fn set(&mut self, index: usize, m: Move) {
-    self.moves[index] = m;
-  }
-
 }
 
 pub fn format_square(sq: Square) -> String {

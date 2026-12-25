@@ -4,11 +4,13 @@ AdiChess is a strong, UCI-compatible chess engine written in Rust. This is the *
 
 ## Features
 
-*   **UCI Compatible**: Works with any standard chess GUI (Arena, CuteChess, Lichess-bot, etc.).
-*   **Advanced Search**: Alpha-Beta pruning, Principal Variation Search (PVS), Null Move Pruning, Late Move Reductions (LMR).
-*   **Efficient Evaluation**: evaluation with Halfkp NNUE (Stockfish 13 NNUE architecture).
-*   **Transposition Table**: High-performance, lock-less transposition table.
-*   **Parallel Search**: Supports multi-threaded search (Lazy SMP).
+*   **UCI Compatible**: Works with any standard chess GUI (Arena, CuteChess, Lichess-bot, etc.). `stop`, `isready` and `quit` are handled during search.
+*   **Search**: PVS with aspiration windows, singular/double extensions and multi-cut, null move with verification, ProbCut, reverse futility, razoring, history-driven late move reductions and pruning, and quiescence with check evasions.
+*   **Move ordering**: Staged move picker with butterfly, continuation (1/2/4/6 ply), capture and pawn-structure histories.
+*   **Evaluation**: HalfKP 256x2-32-32 NNUE (Stockfish 13 architecture) with lazy accumulator updates, AVX2/AVX-VNNI inference and correction history.
+*   **Transposition Table**: Lock-less, shared between threads.
+*   **Parallel Search**: Lazy SMP.
+*   **Endgames**: Syzygy WDL probing in search, DTZ probing at the root.
 
 ## Installation
 
@@ -36,8 +38,19 @@ If you prefer to build the engine yourself, you will need [Rust](https://www.rus
     ```
 
 3.  The executable will be located at release section of repository:
-    *   **Linux/Mac**: `target/release/chess_engine_linux`
+    *   **Linux/Mac**: `target/release/chess_engine`
     *   **Windows**: `target/release/chess_engine.exe`
+
+    Builds target CPUs with AVX2 (Intel Haswell / AMD Zen or newer). For older CPUs, delete `.cargo/config.toml` first.
+
+### Development
+
+```bash
+cargo test --release                      # perft, NNUE, SEE, hashing and tablebase checks
+./target/release/chess_engine bench       # speed + node-count fingerprint of the search
+```
+
+A change meant only to make the engine faster must not change the `bench` node count. Anything that does change it should be validated with a match (e.g. `cutechess-cli`).
 
 ## Usage
 
@@ -50,7 +63,7 @@ Follow the official instructions here: [lichess-bot-devs/lichess-bot](https://gi
 
 ### Required Files for Full Potential
 
-To ensure the engine plays at its maximum strength, you need to place the following files in the same directory as the engine executable (e.g., inside `target/release/`):
+To ensure the engine plays at its maximum strength, the following files should be in the working directory, next to the executable, or in a parent folder of it (running `target/release/chess_engine` finds the copies in the repository root):
 
 1.  **NNUE Network File** (Required)
     *   **File Name**: `nn-62ef826d1a6d.nnue`
@@ -59,12 +72,13 @@ To ensure the engine plays at its maximum strength, you need to place the follow
 
 2.  **Opening Book** (Recommended)
     *   **File Name**: `Perfect2023.bin`
-    *   *Note*: This file is included in the repository.
+    *   *Note*: This file is included in the repository. Turn it off with the UCI option `OwnBook`.
 
 3.  **Syzygy Endgame Tablebases** (Optional)
     *   **Download**: [Lichess Tablebases](https://tablebase.lichess.ovh/tables/standard/)
+    *   Put them in a `syzygy` folder, or set the `SyzygyPath` option or `SYZYGY_PATH` environment variable.
     *   **Recommendation**: Download 3, 4, 5 and 6-piece (only if you want super good endgames as they consume a lot of space and memory, 2-3-5 is fine) tables.
-    *   *Warning*: 7-piece tables require terabytes of RAM. Stick to 5-piece tables for standard use.
+    *   *Warning*: 7-piece tables require terabytes of disk space. Stick to 5-piece tables for standard use.
 
 ## Feel free to contribute
 Reach out to me on X: [x](https://x.com/AdityaMandal_)

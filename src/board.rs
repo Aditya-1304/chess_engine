@@ -4,7 +4,7 @@ use crate::{
   movegen,
   moves::{self, Move, MoveList},
   nnue,
-  types::{Accumulator, Bitboard, Color, PieceType, Square},
+  types::{Bitboard, Color, PieceType, Square},
   zobrist,
 };
 
@@ -17,6 +17,30 @@ pub struct UndoInfo {
   pub old_halfmove_clock: u8,
   pub captured_piece: u8,
   pub old_zobrist_hash: ZHash,
+  pub old_keys: PartialKeys,
+}
+
+/// Hashes of parts of the position, used to index correction and pawn history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartialKeys {
+  pub pawn: ZHash,
+  pub minor: ZHash,
+  pub non_pawn: [ZHash; 2],
+}
+
+impl PartialKeys {
+  #[inline(always)]
+  fn toggle(&mut self, pt: PieceType, c: Color, key: ZHash) {
+    match pt {
+      PieceType::Pawn => self.pawn ^= key,
+      _ => {
+        self.non_pawn[c as usize] ^= key;
+        if matches!(pt, PieceType::Knight | PieceType::Bishop | PieceType::King) {
+          self.minor ^= key;
+        }
+      }
+    }
+  }
 }
 
 #[derive(Clone)]
@@ -30,7 +54,10 @@ pub struct Board {
   pub fullmove_number: u32,
   pub zobrist_hash: ZHash,
   pub history: Vec<UndoInfo>,
-  pub accumulator: [Accumulator; 2],
+  pub keys: PartialKeys,
+  /// Plies since the last null move; repetitions can not reach across one.
+  pub plies_from_null: u32,
+  pub nnue: nnue::NnueState,
   pub king_sq: [Square; 2],
   pub piece_on: [u8; 64],
 }
@@ -122,37 +149,16 @@ fn decode_piece_type(encoded: u8) -> PieceType {
 
 impl Board {
 
-    pub fn clone_for_search(&self) -> Self {
-      Board {
-        pieces: self.pieces,
-        occupancy: self.occupancy,
-        side_to_move: self.side_to_move,
-        castling_rights: self.castling_rights,
-        en_passant: self.en_passant,
-        halfmove_clock: self.halfmove_clock,
-        fullmove_number: self.fullmove_number,
-        zobrist_hash: self.zobrist_hash,
-        history: {
-            let mut h = Vec::with_capacity(self.history.len() + 256);
-            h.extend_from_slice(&self.history);
-            h
-        },
-        accumulator: self.accumulator,
-        king_sq: self.king_sq,
-        piece_on: self.piece_on,
-
-      }
-    }
     pub fn from_fen(fen: &str) -> Result<Board, &'static str> {
         let mut board = Board::default();
         let parts: Vec<&str> = fen.split_whitespace().collect();
-        if parts.len() != 6 {
-          return Err("Invalid FEN: must have 6 fields");
+        if parts.len() < 4 {
+          return Err("Invalid FEN: must have at least 4 fields");
         }
 
         let piece_placement = parts[0];
-        let mut rank = 7;
-        let mut file = 0;
+        let mut rank = 7i8;
+        let mut file = 0u8;
         for ch in piece_placement.chars() {
             if ch == '/' {
                 rank -= 1;
@@ -160,10 +166,10 @@ impl Board {
             } else if let Some(digit) = ch.to_digit(10) {
                 file += digit as u8;
             } else {
-                if file > 7 {
+                if file > 7 || rank < 0 {
                     return Err("Invalid FEN: piece placement");
                 }
-                let square = rank * 8 + file;
+                let square = rank as u8 * 8 + file;
                 let color = if ch.is_uppercase() {
                     Color::White
                 } else {
@@ -203,14 +209,26 @@ impl Board {
         board.en_passant = if parts[3] == "-" {
             None
         } else {
-            let chars: Vec<char> = parts[3].chars().collect();
-            let f = (chars[0] as u8) - b'a';
-            let r = (chars[1] as u8) - b'1';
-            Some(r * 8 + f)
+            match parts[3].as_bytes() {
+                [f @ b'a'..=b'h', r @ (b'3' | b'6')] => Some((r - b'1') * 8 + (f - b'a')),
+                _ => return Err("Invalid FEN: en passant square"),
+            }
         };
 
-        board.halfmove_clock = parts[4].parse().unwrap_or(0);
-        board.fullmove_number = parts[5].parse().unwrap_or(1);
+        board.halfmove_clock = parts.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+        board.fullmove_number = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(1);
+
+        if board.pieces[PieceType::King as usize].iter().any(|k| k.count_ones() != 1) {
+            return Err("Invalid FEN: each side needs exactly one king");
+        }
+        // Drop castling rights that the piece placement does not support.
+        for (right, c, k, r) in [(WK_CASTLE, 0, 4, 7), (WQ_CASTLE, 0, 4, 0), (BK_CASTLE, 1, 60, 63), (BQ_CASTLE, 1, 60, 56)] {
+            if board.pieces[PieceType::King as usize][c] & (1u64 << k) == 0
+                || board.pieces[PieceType::Rook as usize][c] & (1u64 << r) == 0
+            {
+                board.castling_rights &= !right;
+            }
+        }
 
         board.king_sq[Color::White as usize] = 
             board.pieces[PieceType::King as usize][Color::White as usize].trailing_zeros() as Square;
@@ -218,12 +236,14 @@ impl Board {
             board.pieces[PieceType::King as usize][Color::Black as usize].trailing_zeros() as Square;
 
         
+        movegen::init();
+        if board.was_illegal() {
+            return Err("Invalid FEN: the side not to move is in check");
+        }
+
         board.zobrist_hash = board.calculate_zobrist_hash();
 
-        // Initialize NNUE
-        if nnue::is_enabled() {
-            board.accumulator = nnue::refresh_accumulator(&board);
-        }
+        board.keys = board.calculate_partial_keys();
 
         Ok(board)
     }
@@ -364,6 +384,18 @@ impl Board {
     }
 
 
+    fn calculate_partial_keys(&self) -> PartialKeys {
+        let mut keys = PartialKeys::default();
+        for sq in 0..64u8 {
+            let v = self.piece_on[sq as usize];
+            if v != EMPTY_PIECE {
+                let (pt, c) = (decode_piece_type(v), if v < 6 { Color::White } else { Color::Black });
+                keys.toggle(pt, c, zobrist::keys().pieces[pt as usize][c as usize][sq as usize]);
+            }
+        }
+        keys
+    }
+
     fn calculate_zobrist_hash(&self) -> ZHash {
         let keys = zobrist::keys();
         let mut hash: ZHash = 0;
@@ -428,15 +460,14 @@ impl Board {
         old_halfmove_clock: self.halfmove_clock,
         captured_piece: captured_byte,
         old_zobrist_hash: self.zobrist_hash,
+        old_keys: self.keys,
         };
         self.history.push(undo);
 
-        // NNUE Incremental Updates
-        let has_nnue = nnue::is_enabled();
-        if has_nnue {
-            if moving_piece != PieceType::King {
-                self.apply_nnue_updates(m, moving_piece, captured, us, them, true);
-            }
+        self.plies_from_null += 1;
+        let mut dirty = nnue::Dirty::NONE;
+        if moving_piece == PieceType::King {
+            dirty.king_moved = 1 << us as u8;
         }
 
         // Update Board State
@@ -453,10 +484,16 @@ impl Board {
             if flag == moves::EN_PASSANT_CAPTURE_FLAG {
                 let captured_sq = if us == Color::White { to - 8 } else { to + 8 };
                 self.remove_piece(PieceType::Pawn, them, captured_sq);
-                hash ^= keys.pieces[PieceType::Pawn as usize][them as usize][captured_sq as usize];
+                let key = keys.pieces[PieceType::Pawn as usize][them as usize][captured_sq as usize];
+                hash ^= key;
+                self.keys.toggle(PieceType::Pawn, them, key);
+                dirty.sub[1] = (encode_piece(PieceType::Pawn, them), captured_sq);
             } else {
                 self.remove_piece(cap_pt, them, to);
-                hash ^= keys.pieces[cap_pt as usize][them as usize][to as usize];
+                let key = keys.pieces[cap_pt as usize][them as usize][to as usize];
+                hash ^= key;
+                self.keys.toggle(cap_pt, them, key);
+                dirty.sub[1] = (encode_piece(cap_pt, them), to);
             }
         }
 
@@ -465,25 +502,46 @@ impl Board {
             self.king_sq[us as usize] = to;
         }
 
-        hash ^= keys.pieces[moving_piece as usize][us as usize][from as usize];
-        hash ^= keys.pieces[moving_piece as usize][us as usize][to as usize];
+        let key = keys.pieces[moving_piece as usize][us as usize][from as usize]
+            ^ keys.pieces[moving_piece as usize][us as usize][to as usize];
+        hash ^= key;
+        self.keys.toggle(moving_piece, us, key);
+        if moving_piece != PieceType::King {
+            dirty.sub[0] = (encode_piece(moving_piece, us), from);
+            dirty.add = (encode_piece(moving_piece, us), to);
+        } else {
+            // Kings are not features: a captured piece becomes the only removal.
+            dirty.sub.swap(0, 1);
+        }
 
         if moves::is_promotion(m) {
             let promo = moves::promotion_piece(m);
             self.remove_piece(PieceType::Pawn, us, to);
             self.add_piece(promo, us, to);
-            hash ^= keys.pieces[PieceType::Pawn as usize][us as usize][to as usize];
-            hash ^= keys.pieces[promo as usize][us as usize][to as usize];
+            let pawn_key = keys.pieces[PieceType::Pawn as usize][us as usize][to as usize];
+            let promo_key = keys.pieces[promo as usize][us as usize][to as usize];
+            hash ^= pawn_key ^ promo_key;
+            self.keys.toggle(PieceType::Pawn, us, pawn_key);
+            self.keys.toggle(promo, us, promo_key);
+            dirty.add = (encode_piece(promo, us), to);
         } else if flag == moves::KING_CASTLE_FLAG {
             let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
             self.move_piece(PieceType::Rook, us, rf, rt);
-            hash ^= keys.pieces[PieceType::Rook as usize][us as usize][rf as usize];
-            hash ^= keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
+            let key = keys.pieces[PieceType::Rook as usize][us as usize][rf as usize]
+                ^ keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
+            hash ^= key;
+            self.keys.toggle(PieceType::Rook, us, key);
+            dirty.sub[0] = (encode_piece(PieceType::Rook, us), rf);
+            dirty.add = (encode_piece(PieceType::Rook, us), rt);
         } else if flag == moves::QUEEN_CASTLE_FLAG {
             let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
             self.move_piece(PieceType::Rook, us, rf, rt);
-            hash ^= keys.pieces[PieceType::Rook as usize][us as usize][rf as usize];
-            hash ^= keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
+            let key = keys.pieces[PieceType::Rook as usize][us as usize][rf as usize]
+                ^ keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
+            hash ^= key;
+            self.keys.toggle(PieceType::Rook, us, key);
+            dirty.sub[0] = (encode_piece(PieceType::Rook, us), rf);
+            dirty.add = (encode_piece(PieceType::Rook, us), rt);
         }
 
         self.en_passant = if flag == moves::DOUBLE_PAWN_PUSH_FLAG {
@@ -492,7 +550,8 @@ impl Board {
             } else {
                 from - 8
             };
-            if (movegen::pawn_attacks(them, ep_sq)
+            // Hashed only if a pawn of theirs stands where it could capture.
+            if (movegen::pawn_attacks(us, ep_sq)
                 & self.pieces[PieceType::Pawn as usize][them as usize])
                 != 0
             {
@@ -506,7 +565,7 @@ impl Board {
         if moving_piece == PieceType::Pawn || captured.is_some() {
             self.halfmove_clock = 0;
         } else {
-            self.halfmove_clock += 1;
+            self.halfmove_clock = self.halfmove_clock.saturating_add(1);
         }
         if us == Color::Black {
             self.fullmove_number += 1;
@@ -519,17 +578,15 @@ impl Board {
         self.side_to_move = them;
         self.zobrist_hash = hash;
 
-        //  King Move Refresh 
-        if has_nnue && moving_piece == PieceType::King {
-            self.accumulator[us as usize] = nnue::refresh_accumulator_side(self, us);
-        }
-
-        
+        self.nnue.push(dirty);
     }
 
     pub fn unmake_move(&mut self, m: Move) {
         let undo = self.history.pop().expect("unmake_move called with empty history");
         self.zobrist_hash = undo.old_zobrist_hash;
+        self.keys = undo.old_keys;
+        self.plies_from_null = self.plies_from_null.saturating_sub(1);
+        self.nnue.pop();
 
 
         let from = moves::from_sq(m);
@@ -580,110 +637,6 @@ impl Board {
             }
         }
 
-        if nnue::is_enabled() {
-            if moving_piece == PieceType::King {
-                self.accumulator[us as usize] = nnue::refresh_accumulator_side(self, us);
-            } else {
-                self.apply_nnue_updates(m, moving_piece, captured_piece_type, us, them, false);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn apply_nnue_updates(
-        &mut self,
-        m: Move,
-        moving_piece: PieceType,
-        captured: Option<PieceType>,
-        us: Color,
-        them: Color,
-        forward: bool,
-    ) {
-
-        let wk_sq = self.king_sq[Color::White as usize];
-        let bk_sq = self.king_sq[Color::Black as usize];
-
-        let from = moves::from_sq(m);
-        let to = moves::to_sq(m);
-        let flag = moves::flag(m);
-
-        let mut batch_w = [(0usize, false); 8];
-        let mut batch_b = [(0usize, false); 8];
-        let mut count = 0;
-
-        // Moving piece (remove from source)
-        let idx_w = nnue::halfkp_index(wk_sq, from, moving_piece, us, Color::White);
-        let idx_b = nnue::halfkp_index(bk_sq, from, moving_piece, us, Color::Black);
-        batch_w[count] = (idx_w, if forward { false } else { true });
-        batch_b[count] = (idx_b, if forward { false } else { true });
-        count += 1;
-
-        // Capture handling
-        if let Some(cap_pt) = captured {
-            let (cap_sq, cap_pt) = if flag == moves::EN_PASSANT_CAPTURE_FLAG {
-                (if us == Color::White { to - 8 } else { to + 8 }, PieceType::Pawn)
-            } else {
-                (to, cap_pt)
-            };
-            
-            let idx_w = nnue::halfkp_index(wk_sq, cap_sq, cap_pt, them, Color::White);
-            let idx_b = nnue::halfkp_index(bk_sq, cap_sq, cap_pt, them, Color::Black);
-            batch_w[count] = (idx_w, if forward { false } else { true });
-            batch_b[count] = (idx_b, if forward { false } else { true });
-            count += 1;
-        }
-
-        // Moving piece or Promotion
-        let (dest_pt, dest_sq) = if moves::is_promotion(m) {
-            (moves::promotion_piece(m), to)
-        } else {
-            (moving_piece, to)
-        };
-        
-        let idx_w = nnue::halfkp_index(wk_sq, dest_sq, dest_pt, us, Color::White);
-        let idx_b = nnue::halfkp_index(bk_sq, dest_sq, dest_pt, us, Color::Black);
-        batch_w[count] = (idx_w, if forward { true } else { false });
-        batch_b[count] = (idx_b, if forward { true } else { false });
-        count += 1;
-
-        // 4. Castle handling (Rook move)
-        if flag == moves::KING_CASTLE_FLAG {
-            let (r_from, r_to) = if us == Color::White { (7, 5) } else { (63, 61) };
-            
-            // Remove rook from old square
-            let idx_w_rem = nnue::halfkp_index(wk_sq, r_from, PieceType::Rook, us, Color::White);
-            let idx_b_rem = nnue::halfkp_index(bk_sq, r_from, PieceType::Rook, us, Color::Black);
-            batch_w[count] = (idx_w_rem, if forward { false } else { true });
-            batch_b[count] = (idx_b_rem, if forward { false } else { true });
-            count += 1;
-            
-            // Add rook to new square
-            let idx_w_add = nnue::halfkp_index(wk_sq, r_to, PieceType::Rook, us, Color::White);
-            let idx_b_add = nnue::halfkp_index(bk_sq, r_to, PieceType::Rook, us, Color::Black);
-            batch_w[count] = (idx_w_add, if forward { true } else { false });
-            batch_b[count] = (idx_b_add, if forward { true } else { false });
-            count += 1;
-        } else if flag == moves::QUEEN_CASTLE_FLAG {
-            let (r_from, r_to) = if us == Color::White { (0, 3) } else { (56, 59) };
-            
-            // Remove rook from old square
-            let idx_w_rem = nnue::halfkp_index(wk_sq, r_from, PieceType::Rook, us, Color::White);
-            let idx_b_rem = nnue::halfkp_index(bk_sq, r_from, PieceType::Rook, us, Color::Black);
-            batch_w[count] = (idx_w_rem, if forward { false } else { true });
-            batch_b[count] = (idx_b_rem, if forward { false } else { true });
-            count += 1;
-            
-            // Add rook to new square
-            let idx_w_add = nnue::halfkp_index(wk_sq, r_to, PieceType::Rook, us, Color::White);
-            let idx_b_add = nnue::halfkp_index(bk_sq, r_to, PieceType::Rook, us, Color::Black);
-            batch_w[count] = (idx_w_add, if forward { true } else { false });
-            batch_b[count] = (idx_b_add, if forward { true } else { false });
-            count += 1;
-        }
-
-        // Apply batches
-        nnue::update_feature_batch(&mut self.accumulator[0], &batch_w[..count]);
-        nnue::update_feature_batch(&mut self.accumulator[1], &batch_b[..count]);
     }
 
     pub fn generate_pseudo_legal_moves(&self, list: &mut MoveList) {
@@ -704,7 +657,7 @@ impl Board {
         self.generate_pseudo_legal_moves(&mut move_list);
 
         for &m in move_list.iter() {
-            let undo = self.make_move(m);
+            self.make_move(m);
 
             let us = if self.side_to_move == Color::White {
                 Color::Black
@@ -721,74 +674,74 @@ impl Board {
         nodes
     }
 
-    pub fn is_repetition(&self) -> bool {
-        let mut count = 0;
-        for undo in self.history.iter().rev() {
-            if undo.old_halfmove_clock == 0 {
-                break;
-            }
-            if undo.old_zobrist_hash == self.zobrist_hash {
-                count += 1;
-                if count >= 2 {
+    /// True if the side that just moved left its own king in check.
+    #[inline(always)]
+    pub fn was_illegal(&self) -> bool {
+        let mover = self.side_to_move.flip();
+        self.is_square_attacked(self.king_sq[mover as usize], self.side_to_move)
+    }
+
+    #[inline(always)]
+    pub fn in_check(&self) -> bool {
+        self.is_square_attacked(self.king_sq[self.side_to_move as usize], self.side_to_move.flip())
+    }
+
+    /// Repetition test for a node `ply` moves below the search root. Repeating a
+    /// position that occurred inside the search tree counts immediately; one from
+    /// the game history needs to have occurred twice.
+    pub fn is_repetition(&self, ply: usize) -> bool {
+        let window = (self.halfmove_clock as usize).min(self.plies_from_null as usize);
+        let n = self.history.len();
+        let mut seen = false;
+        let mut back = 4;
+        while back <= window && back <= n {
+            if self.history[n - back].old_zobrist_hash == self.zobrist_hash {
+                if back < ply || seen {
                     return true;
                 }
+                seen = true;
             }
+            back += 2;
         }
         false
     }
 
-    pub fn make_null_move(&mut self) -> Option<Square> {
-        let keys = zobrist::keys();
-        let old_ep = self.en_passant;
-
-        if let Some(ep) = self.en_passant {
-          let them = if self.side_to_move == Color::White {
-            Color::Black
-          } else {
-            Color::White
-          };
-          let our_pawns = self.pieces[PieceType::Pawn as usize][self.side_to_move as usize];
-
-          if (movegen::pawn_attacks(them, ep) & our_pawns) != 0 {
-            self.zobrist_hash ^= keys.en_passant_file[(ep % 8) as usize];
-          }   
-          self.en_passant = None;
-        }
-
-        self.zobrist_hash ^= keys.side_to_move;
-        self.side_to_move = if self.side_to_move == Color::White {
-            Color::Black
-        } else {
-            Color::White
-        };
-
-        old_ep
+    #[inline(always)]
+    pub fn has_non_pawn_material(&self, c: Color) -> bool {
+        let c = c as usize;
+        self.occupancy[c] & !(self.pieces[PieceType::Pawn as usize][c] | self.pieces[PieceType::King as usize][c]) != 0
     }
 
-    pub fn unmake_null_move(&mut self, old_ep: Option<Square>) {
+    /// Passes the turn. Undo with `unmake_null_move`, giving back the return value.
+    pub fn make_null_move(&mut self) -> u32 {
         let keys = zobrist::keys();
-
-        self.side_to_move = if self.side_to_move == Color::White {
-            Color::Black
-        } else {
-            Color::White
-        };
-
-        self.zobrist_hash ^= keys.side_to_move;
-
-        if let Some(ep) = old_ep {
-
-          let them = if self.side_to_move == Color::White {
-            Color::Black
-          } else {
-              Color::White
-          };
-          let our_pawn = self.pieces[PieceType::Pawn as usize][self.side_to_move as usize];
-          if (movegen::pawn_attacks(them, ep) & our_pawn) != 0 {
-            self.zobrist_hash ^= keys.en_passant_file[(ep % 8) as usize];
-          }
-            self.en_passant = Some(ep);
+        self.history.push(UndoInfo {
+            old_castling_rights: self.castling_rights,
+            old_en_passant: self.en_passant,
+            old_halfmove_clock: self.halfmove_clock,
+            captured_piece: 6,
+            old_zobrist_hash: self.zobrist_hash,
+            old_keys: self.keys,
+        });
+        let us = self.side_to_move;
+        if let Some(ep) = self.en_passant.take() {
+            if movegen::pawn_attacks(us.flip(), ep) & self.pieces[PieceType::Pawn as usize][us as usize] != 0 {
+                self.zobrist_hash ^= keys.en_passant_file[(ep % 8) as usize];
+            }
         }
+        self.zobrist_hash ^= keys.side_to_move;
+        self.side_to_move = us.flip();
+        self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        std::mem::replace(&mut self.plies_from_null, 0)
+    }
+
+    pub fn unmake_null_move(&mut self, plies_from_null: u32) {
+        let undo = self.history.pop().expect("unmake_null_move called with empty history");
+        self.side_to_move = self.side_to_move.flip();
+        self.en_passant = undo.old_en_passant;
+        self.halfmove_clock = undo.old_halfmove_clock;
+        self.zobrist_hash = undo.old_zobrist_hash;
+        self.plies_from_null = plies_from_null;
     }
 }
 
@@ -874,7 +827,9 @@ impl Default for Board {
             fullmove_number: 1,
             zobrist_hash: 0,
             history: Vec::new(),
-            accumulator: [Accumulator::default(); 2],
+            keys: PartialKeys::default(),
+            plies_from_null: 0,
+            nnue: nnue::NnueState::new(),
             king_sq: [4, 60],
             piece_on: [EMPTY_PIECE; 64]
         }
@@ -901,6 +856,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bad_fens() {
+        for fen in [
+            "8/8/8/3k4/8/8/1r6/K2Q4 w - - 0 1", // black in check, white to move
+            "8/8/8/8/8/8/8/K7 w - - 0 1",
+            "rnbqkbnr/ppppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "",
+        ] {
+            assert!(Board::from_fen(fen).is_err(), "{fen}");
+        }
+    }
+
+    #[test]
     fn make_unmake_move() {
         let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
         let mut board = Board::from_fen(fen).unwrap();
@@ -913,6 +880,43 @@ mod tests {
 
         assert_eq!(original_fen, board.to_fen());
         assert_eq!(original_hash, board.zobrist_hash);
+    }
+
+    /// Incremental hashes must equal the from-scratch ones at every node, and
+    /// `is_pseudo_legal` must accept exactly the generated moves.
+    #[test]
+    fn keys_and_pseudo_legality() {
+        fn walk(b: &mut Board, depth: u32, pool: &mut Vec<Move>) {
+            assert_eq!(b.zobrist_hash, b.calculate_zobrist_hash());
+            assert_eq!(b.keys, b.calculate_partial_keys());
+            let mut list = MoveList::new();
+            b.generate_pseudo_legal_moves(&mut list);
+            let (mut noisy, mut quiet) = (MoveList::new(), MoveList::new());
+            movegen::generate_noisy(b, &mut noisy);
+            movegen::generate_quiets(b, &mut quiet);
+            assert_eq!(noisy.len() + quiet.len(), list.len());
+            for &m in list.iter() {
+                assert!(movegen::is_pseudo_legal(b, m));
+            }
+            for &m in pool.iter() {
+                assert_eq!(movegen::is_pseudo_legal(b, m), list.iter().any(|&x| x == m), "{} {}", b.to_fen(), moves::format(m));
+            }
+            if depth == 0 { return; }
+            for &m in list.iter() {
+                if !pool.contains(&m) && pool.len() < 400 { pool.push(m); }
+                b.make_move(m);
+                if !b.was_illegal() { walk(b, depth - 1, pool); }
+                b.unmake_move(m);
+            }
+        }
+        movegen::init();
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        ] {
+            walk(&mut Board::from_fen(fen).unwrap(), 2, &mut Vec::new());
+        }
     }
 
     #[test]
