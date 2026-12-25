@@ -40,8 +40,10 @@ impl TimeManager {
                     (0.8 * base, if n < 2.0 { 0.9 * t } else { (4.0 * base).min(0.7 * t) })
                 }
                 None => {
-                    let base = t / 24.0 + 0.8 * inc;
-                    (0.7 * base, (3.5 * base).min(0.5 * t))
+                    // Spends most of the clock by about move 60; the share is of
+                    // what remains, so it can never run out.
+                    let base = t / 18.0 + 0.85 * inc;
+                    (0.7 * base, (4.0 * base).min(0.5 * t))
                 }
             };
             tm.fixed = false;
