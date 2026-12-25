@@ -32,10 +32,13 @@ If you prefer to build the engine yourself, you will need [Rust](https://www.rus
     cd chess_engine
     ```
 
-2.  Build the engine in release mode:
+2.  Build the engine:
     ```bash
-    cargo build --release
+    rustup component add llvm-tools   # once
+    ./build.sh
     ```
+
+    This makes a profile-guided build, 2-3% faster than a plain `cargo build --release`, which also works (use it on Windows, or while developing).
 
 3.  The executable will be located at release section of repository:
     *   **Linux/Mac**: `target/release/chess_engine`
