@@ -9,12 +9,12 @@ use std::time::Instant;
 fn main() {
     movegen::init();
 
-    match nnue::Network::load(&chess_engine::find_resource("nn-62ef826d1a6d.nnue")) {
+    match nnue::Network::load(&chess_engine::find_resource(nnue::FILE_NAME)) {
         Ok(net) => {
             nnue::NETWORK.set(net).ok();
         }
         Err(e) => {
-            println!("info string WARNING: nn-62ef826d1a6d.nnue not loaded ({e}); using weak classical evaluation");
+            println!("info string WARNING: {} not loaded ({e}); using weak classical evaluation", nnue::FILE_NAME);
         }
     }
 

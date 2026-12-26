@@ -130,7 +130,12 @@ impl Engine {
             }
             Some("bench") => crate::bench::run(t.next().and_then(|d| d.parse().ok()).unwrap_or(13)),
             Some("d") => println!("{}{}", self.board, self.board.to_fen()),
-            Some("eval") => println!("{}", crate::eval::evaluate(&mut self.board)),
+            Some("eval") => {
+                if crate::nnue::is_enabled() {
+                    println!("network {}", crate::nnue::evaluate(&mut self.board));
+                }
+                println!("{}", crate::eval::evaluate(&mut self.board));
+            }
             _ => {}
         }
     }
