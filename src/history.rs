@@ -3,8 +3,10 @@ use crate::board::Board;
 use crate::moves::{self, Move};
 use crate::types::{Bitboard, Color, PieceType};
 use std::sync::atomic::{AtomicI16, Ordering::Relaxed};
+use std::sync::Arc;
 
 const MAX_HISTORY: i32 = 16384;
+/// Pawn-history slots per thread; a power of two.
 const PAWN_SLOTS: usize = 1024;
 /// Plies from the root that have their own butterfly table.
 pub const LOW_PLIES: usize = 5;
@@ -33,50 +35,73 @@ fn shared_gravity(entry: &AtomicI16, bonus: i32, max: i32) {
     entry.store(e, Relaxed);
 }
 
-/// Evaluation errors by position structure. All threads learn into one copy, so
-/// what one of them finds out improves the evaluation of every other.
-pub struct SharedCorrections {
-    slots: Box<[Corrections]>,
+/// Statistics all threads learn into together, so that what one of them finds
+/// out helps every other.
+pub struct SharedHistories {
+    /// Evaluation errors by position structure.
+    corrections: Box<[Corrections]>,
+    pawn: Box<[[AtomicI16; PIECE_TO]]>,
+    cont: Box<[[AtomicI16; PIECE_TO]; PIECE_TO + 1]>,
 }
 
 /// One slot; each field is looked up with its own hash. Indexed by side to move.
-#[derive(Default)]
 struct Corrections {
-    pawn: [AtomicI16; 2],
+    /// Also split by whether queens are on the board.
+    pawn: [[AtomicI16; 2]; 2],
     minor: [AtomicI16; 2],
     non_pawn: [[AtomicI16; 2]; 2],
 }
 
-impl SharedCorrections {
+impl SharedHistories {
     /// Grows with the thread count, so that sharing does not mean more collisions.
     pub fn new(threads: usize) -> Self {
-        let n = CORR_SLOTS * threads.max(1).next_power_of_two();
-        SharedCorrections { slots: (0..n).map(|_| Corrections::default()).collect() }
+        let n = threads.max(1).next_power_of_two();
+        // SAFETY: atomic integers, for which zero is valid. Allocated directly
+        // because the tables are too large for the stack.
+        unsafe {
+            SharedHistories {
+                corrections: Box::new_zeroed_slice(CORR_SLOTS * n).assume_init(),
+                pawn: Box::new_zeroed_slice(PAWN_SLOTS * n).assume_init(),
+                cont: Box::new_zeroed().assume_init(),
+            }
+        }
     }
 
     #[inline(always)]
     fn at(&self, key: u64) -> &Corrections {
-        &self.slots[key as usize & (self.slots.len() - 1)]
+        &self.corrections[key as usize & (self.corrections.len() - 1)]
+    }
+
+    #[inline(always)]
+    fn pawn_row(&self, b: &Board) -> &[AtomicI16; PIECE_TO] {
+        &self.pawn[b.keys.pawn as usize & (self.pawn.len() - 1)]
     }
 
     pub fn clear(&self) {
-        for c in &self.slots {
-            for e in c.pawn.iter().chain(&c.minor).chain(c.non_pawn.iter().flatten()) {
+        for c in &self.corrections {
+            for e in c.pawn.iter().flatten().chain(&c.minor).chain(c.non_pawn.iter().flatten()) {
                 e.store(0, Relaxed);
             }
+        }
+        for e in self.pawn.iter().chain(self.cont.iter()).flatten() {
+            e.store(0, Relaxed);
         }
     }
 }
 
+/// The statistics one thread searches with: its own and the shared ones.
 pub struct Histories {
+    own: Box<Own>,
+    shared: Arc<SharedHistories>,
+}
+
+struct Own {
     /// Indexed by colour, then by whether the from/to squares are attacked.
     main: [[[i16; 4096]; 4]; 2],
     /// Quiet moves near the root; forgotten at the start of every search.
     low_ply: [[i16; 4096]; LOW_PLIES],
     /// Indexed by whether the target is defended, then by the captured piece.
     capture: [[[i16; 6]; 2]; PIECE_TO],
-    pawn: [[i16; PIECE_TO]; PAWN_SLOTS],
-    cont: [[i16; PIECE_TO]; PIECE_TO + 1],
     corr_cont: [[i16; PIECE_TO]; PIECE_TO + 1],
 }
 
@@ -89,6 +114,12 @@ pub fn piece_to(b: &Board, m: Move) -> PieceTo {
 #[inline(always)]
 fn danger(m: Move, threats: Bitboard) -> usize {
     ((threats >> moves::from_sq(m) & 1) << 1 | threats >> moves::to_sq(m) & 1) as usize
+}
+
+#[inline(always)]
+fn has_queens(b: &Board) -> usize {
+    let queens = &b.pieces[PieceType::Queen as usize];
+    (queens[0] | queens[1] != 0) as usize
 }
 
 /// Whether the enemy can recapture on the destination of `m`.
@@ -105,14 +136,14 @@ pub fn victim(b: &Board, m: Move) -> usize {
 }
 
 impl Histories {
-    pub fn new() -> Box<Self> {
+    pub fn new(shared: Arc<SharedHistories>) -> Self {
         // SAFETY: all fields are integers; zero is valid. Boxed directly because
         // the struct is far too large for the stack.
-        unsafe { Box::new_zeroed().assume_init() }
+        Histories { own: unsafe { Box::new_zeroed().assume_init() }, shared }
     }
 
     pub fn new_search(&mut self) {
-        self.low_ply = [[0; 4096]; LOW_PLIES];
+        self.own.low_ply = [[0; 4096]; LOW_PLIES];
     }
 
     /// Ordering score for a quiet move `ply` plies from the root, zero further down.
@@ -120,33 +151,33 @@ impl Histories {
     pub fn low_ply(&self, ply: usize, m: Move) -> i32 {
         // Fixed-point reciprocal of ply + 1; dividing here is measurably slow.
         const WEIGHT: [i32; LOW_PLIES] = [6 * 1024, 3 * 1024, 2 * 1024, 1536, 1229];
-        if ply < LOW_PLIES { self.low_ply[ply][(m & 0xFFF) as usize] as i32 * WEIGHT[ply] / 1024 } else { 0 }
+        if ply < LOW_PLIES { self.own.low_ply[ply][(m & 0xFFF) as usize] as i32 * WEIGHT[ply] / 1024 } else { 0 }
     }
 
     pub fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {
         if ply < LOW_PLIES {
-            gravity(&mut self.low_ply[ply][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
+            gravity(&mut self.own.low_ply[ply][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
         }
     }
 
     #[inline(always)]
     pub fn capture(&self, b: &Board, m: Move, threats: Bitboard) -> i32 {
-        self.capture[piece_to(b, m)][defended(m, threats)][victim(b, m)] as i32
+        self.own.capture[piece_to(b, m)][defended(m, threats)][victim(b, m)] as i32
     }
 
     #[inline(always)]
     pub fn main(&self, b: &Board, m: Move, threats: Bitboard) -> i32 {
-        self.main[b.side_to_move as usize][danger(m, threats)][(m & 0xFFF) as usize] as i32
+        self.own.main[b.side_to_move as usize][danger(m, threats)][(m & 0xFFF) as usize] as i32
     }
 
     #[inline(always)]
     pub fn cont(&self, prev: PieceTo, pt: PieceTo) -> i32 {
-        self.cont[prev][pt] as i32
+        self.shared.cont[prev][pt].load(Relaxed) as i32
     }
 
     #[inline(always)]
     pub fn pawn(&self, b: &Board, pt: PieceTo) -> i32 {
-        self.pawn[b.keys.pawn as usize % PAWN_SLOTS][pt] as i32
+        self.shared.pawn_row(b)[pt].load(Relaxed) as i32
     }
 
     pub fn update_capture(&mut self, b: &Board, m: Move, threats: Bitboard, bonus: i32) {
@@ -156,48 +187,48 @@ impl Histories {
     /// Capture update for a move already made on the board; the other arguments
     /// describe the position before it.
     pub fn update_capture_for(&mut self, pt: PieceTo, victim: usize, m: Move, threats: Bitboard, bonus: i32) {
-        gravity(&mut self.capture[pt][defended(m, threats)][victim], bonus, MAX_HISTORY);
+        gravity(&mut self.own.capture[pt][defended(m, threats)][victim], bonus, MAX_HISTORY);
     }
 
     /// Butterfly update for a move `c` has already made on the board; `threats`
     /// are the attacks it faced beforehand.
     pub fn update_main_for(&mut self, c: Color, m: Move, threats: Bitboard, bonus: i32) {
-        gravity(&mut self.main[c as usize][danger(m, threats)][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
+        gravity(&mut self.own.main[c as usize][danger(m, threats)][(m & 0xFFF) as usize], bonus, MAX_HISTORY);
     }
 
     /// `prev` holds the moves made 1, 2, 4 and 6 plies ago.
     pub fn update_quiet(&mut self, b: &Board, m: Move, prev: &[PieceTo; 4], threats: Bitboard, bonus: i32) {
         let pt = piece_to(b, m);
         self.update_main_for(b.side_to_move, m, threats, bonus);
-        gravity(&mut self.pawn[b.keys.pawn as usize % PAWN_SLOTS][pt], bonus, MAX_HISTORY);
+        shared_gravity(&self.shared.pawn_row(b)[pt], bonus, MAX_HISTORY);
         self.update_cont(prev, pt, bonus);
     }
 
     pub fn update_cont(&mut self, prev: &[PieceTo; 4], pt: PieceTo, bonus: i32) {
         for (i, &p) in prev.iter().enumerate() {
             if p != NO_MOVE {
-                gravity(&mut self.cont[p][pt], if i < 2 { bonus } else { bonus / 2 }, MAX_HISTORY);
+                shared_gravity(&self.shared.cont[p][pt], if i < 2 { bonus } else { bonus / 2 }, MAX_HISTORY);
             }
         }
     }
 
     /// Learned error of the static evaluation in positions like this one.
     #[inline(always)]
-    pub fn correction(&self, shared: &SharedCorrections, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo) -> i32 {
+    pub fn correction(&self, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo) -> i32 {
         let us = b.side_to_move as usize;
-        let mut v = 12 * shared.at(b.keys.pawn).pawn[us].load(Relaxed) as i32
+        let shared = &self.shared;
+        let mut v = 12 * shared.at(b.keys.pawn).pawn[has_queens(b)][us].load(Relaxed) as i32
             + 8 * shared.at(b.keys.minor).minor[us].load(Relaxed) as i32
             + 11 * shared.at(b.keys.non_pawn[0]).non_pawn[0][us].load(Relaxed) as i32
             + 11 * shared.at(b.keys.non_pawn[1]).non_pawn[1][us].load(Relaxed) as i32;
         if last != NO_MOVE {
-            v += 8 * (self.corr_cont[prev2][last] as i32 + self.corr_cont[prev4][last] as i32);
+            v += 8 * (self.own.corr_cont[prev2][last] as i32 + self.own.corr_cont[prev4][last] as i32);
         }
         v / 128
     }
 
     pub fn update_correction(
         &mut self,
-        shared: &SharedCorrections,
         b: &Board,
         last: PieceTo,
         prev2: PieceTo,
@@ -205,8 +236,9 @@ impl Histories {
         bonus: i32,
     ) {
         let us = b.side_to_move as usize;
+        let shared = &self.shared;
         let bonus = bonus.clamp(-CORR_LIMIT / 4, CORR_LIMIT / 4);
-        shared_gravity(&shared.at(b.keys.pawn).pawn[us], bonus, CORR_LIMIT);
+        shared_gravity(&shared.at(b.keys.pawn).pawn[has_queens(b)][us], bonus, CORR_LIMIT);
         shared_gravity(&shared.at(b.keys.minor).minor[us], bonus, CORR_LIMIT);
         for c in 0..2 {
             shared_gravity(&shared.at(b.keys.non_pawn[c]).non_pawn[c][us], bonus, CORR_LIMIT);
@@ -214,7 +246,7 @@ impl Histories {
         if last != NO_MOVE {
             for p in [prev2, prev4] {
                 if p != NO_MOVE {
-                    gravity(&mut self.corr_cont[p][last], bonus, CORR_LIMIT);
+                    gravity(&mut self.own.corr_cont[p][last], bonus, CORR_LIMIT);
                 }
             }
         }

@@ -10,6 +10,20 @@ pub struct Clock {
     pub nodes: Option<u64>,
 }
 
+/// How settled the search looks after an iteration.
+pub struct Settled {
+    /// Iterations in a row with the same best move.
+    pub stability: i32,
+    /// Share of the nodes spent on the best move.
+    pub effort: f64,
+    /// How much the score fell since the last iteration.
+    pub drop: i32,
+    /// How much lower it is than when we chose our previous move.
+    pub trend: i32,
+    /// Recent changes of the best move, older ones counting for less.
+    pub changes: f64,
+}
+
 #[derive(Clone)]
 pub struct TimeManager {
     start: Instant,
@@ -66,9 +80,7 @@ impl TimeManager {
     }
 
     /// Called after each finished iteration.
-    /// `effort` is the share of nodes spent on the best move, `drop` how much
-    /// the score fell since the last iteration.
-    pub fn should_stop(&self, depth: i32, stability: i32, effort: f64, drop: i32, legal: usize) -> bool {
+    pub fn should_stop(&self, depth: i32, s: &Settled, legal: usize) -> bool {
         if self.fixed {
             return false;
         }
@@ -78,10 +90,12 @@ impl TimeManager {
         if depth < 5 {
             return self.elapsed_ms() as f64 >= self.soft * 2.0;
         }
-        let stable = 1.45 - 0.09 * stability.min(8) as f64;
-        let effort = (2.1 - 1.55 * effort).clamp(0.55, 1.8);
-        let falling = (1.0 + drop as f64 / 120.0).clamp(0.8, 1.6);
-        self.elapsed_ms() as f64 >= (self.soft * stable * effort * falling).min(self.hard as f64)
+        let stable = 1.45 - 0.09 * s.stability.min(8) as f64;
+        let effort = (2.1 - 1.55 * s.effort).clamp(0.55, 1.8);
+        // Balanced so that an ordinary move takes as long as it would without them.
+        let falling = (1.0 + s.drop as f64 / 150.0 + s.trend as f64 / 300.0).clamp(0.75, 1.6);
+        let changing = (0.88 + 0.25 * s.changes).min(1.5);
+        self.elapsed_ms() as f64 >= (self.soft * stable * effort * falling * changing).min(self.hard as f64)
     }
 }
 

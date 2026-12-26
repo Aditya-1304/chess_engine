@@ -7,11 +7,12 @@ use crate::eval;
 use crate::history::{piece_to, victim, Histories, PieceTo, NO_MOVE};
 use crate::movegen;
 use crate::moves::{self, Move, MoveList};
+use crate::params as p;
 use crate::picker::{MovePicker, Stage};
 use crate::see::{see_ge, PIECE_VALUE};
 use crate::syzygy::{self, SyzygyTB};
 use crate::thread::SharedState;
-use crate::timeman::TimeManager;
+use crate::timeman::{Settled, TimeManager};
 use crate::tt::{Bound, TTData};
 use pyrrhic_rs::WdlProbeResult;
 use std::sync::atomic::Ordering::Relaxed;
@@ -34,7 +35,8 @@ static LMR: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
     let mut t = [[0; 64]; 64];
     for d in 1..64 {
         for m in 1..64 {
-            t[d][m] = (1024.0 * (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25)) as i32;
+            let r = (d as f64).ln() * (m as f64).ln() * 100.0 / p::lmr_div() as f64;
+            t[d][m] = (p::lmr_base() as f64 + 1024.0 * r) as i32;
         }
     }
     t
@@ -45,6 +47,8 @@ struct Frame {
     static_eval: i32,
     mv: Move,
     piece_to: PieceTo,
+    /// Legal moves tried here so far, `mv` included.
+    count: usize,
     /// What `mv` captured, as an index into the capture history.
     victim: usize,
     excluded: Move,
@@ -62,6 +66,7 @@ const FRAME: Frame = Frame {
     static_eval: NONE,
     mv: 0,
     piece_to: NO_MOVE,
+    count: 0,
     victim: 0,
     excluded: 0,
     cutoffs: 0,
@@ -94,7 +99,7 @@ pub struct SearchThread {
     pub nodes: u64,
     flushed: u64,
     tb_hits: u64,
-    pub hist: Box<Histories>,
+    pub hist: Histories,
     stack: Box<[Frame; MAX_PLY + OFFSET + 4]>,
     pv: Box<[[Move; MAX_PLY + 1]; MAX_PLY + 1]>,
     pv_len: [usize; MAX_PLY + 1],
@@ -108,6 +113,10 @@ pub struct SearchThread {
     /// Latest score of the best root move in this window, or `NONE` before the
     /// first root move is finished.
     root_score: i32,
+    /// How often the best move changed lately; older changes count for less.
+    best_changes: f64,
+    /// Score of the previous search of this game, or `NONE`.
+    pub last_score: i32,
     stopped: bool,
     tb: Option<SyzygyTB>,
     pub tm: TimeManager,
@@ -175,11 +184,11 @@ impl SearchThread {
     pub fn new(id: usize, shared: Arc<SharedState>) -> Self {
         SearchThread {
             id,
+            hist: Histories::new(Arc::clone(&shared.histories)),
             shared,
             nodes: 0,
             flushed: 0,
             tb_hits: 0,
-            hist: Histories::new(),
             stack: Box::new([FRAME; MAX_PLY + OFFSET + 4]),
             pv: vec![[0; MAX_PLY + 1]; MAX_PLY + 1].into_boxed_slice().try_into().unwrap(),
             pv_len: [0; MAX_PLY + 1],
@@ -189,6 +198,8 @@ impl SearchThread {
             root_depth: 0,
             root_best: 0,
             root_score: NONE,
+            best_changes: 0.0,
+            last_score: NONE,
             stopped: false,
             tb: None,
             tm: TimeManager::unlimited(),
@@ -204,7 +215,13 @@ impl SearchThread {
         if self.nodes & 1023 == 0 {
             self.shared.nodes.fetch_add(self.nodes - self.flushed, Relaxed);
             self.flushed = self.nodes;
-            if self.id == 0 && self.tm.hard_limit_reached() {
+            // While pondering the clock is not ours. The time already spent
+            // counts once the opponent plays the expected move.
+            if self.id == 0
+                && !crate::HOLD.load(Relaxed)
+                && (self.tm.hard_limit_reached()
+                    || self.shared.stop_votes.load(Relaxed) >= self.shared.stop_majority())
+            {
                 self.shared.stop.store(true, Relaxed);
             }
         }
@@ -220,6 +237,7 @@ impl SearchThread {
         self.tb_hits = 0;
         self.stopped = false;
         self.nmp_min_ply = 0;
+        self.best_changes = 0.0;
         self.stack.fill(FRAME);
         self.hist.new_search();
         self.tb = syzygy::get_global_syzygy();
@@ -240,8 +258,9 @@ impl SearchThread {
             self.root_depth = depth;
             self.sel_depth = 0;
             let prev_score = best.score;
+            self.best_changes /= 2.0;
 
-            let mut delta = 14 + avg_score * avg_score / 16000;
+            let mut delta = p::asp_delta() + avg_score * avg_score / 16000;
             let (mut alpha, mut beta) = (-INF, INF);
             if depth >= 4 && !is_decisive(prev_score) {
                 alpha = (prev_score - delta).max(-INF);
@@ -312,13 +331,15 @@ impl SearchThread {
             let spent = self.root_moves.iter().find(|r| r.mv == best.pv[0]).map_or(0, |r| r.nodes);
             let effort = spent as f64 / self.nodes.max(1) as f64;
             let drop = if depth > 5 { prev_score - score } else { 0 };
-            let enough = self.tm.should_stop(depth, stability, effort, drop, self.root_moves.len());
+            let trend = if self.last_score == NONE { 0 } else { self.last_score - score };
+            let settled = Settled { stability, effort, drop, trend, changes: self.best_changes };
+            let enough = self.tm.should_stop(depth, &settled, self.root_moves.len());
             if enough != voted {
                 voted = enough;
                 let votes = &self.shared.stop_votes;
                 if !enough {
                     votes.fetch_sub(1, Relaxed);
-                } else if votes.fetch_add(1, Relaxed) + 1 >= self.shared.stop_majority() {
+                } else if votes.fetch_add(1, Relaxed) + 1 >= self.shared.stop_majority() && !crate::HOLD.load(Relaxed) {
                     self.shared.stop.store(true, Relaxed);
                     break;
                 }
@@ -326,6 +347,7 @@ impl SearchThread {
         }
         self.shared.nodes.fetch_add(self.nodes - self.flushed, Relaxed);
         self.flushed = self.nodes;
+        self.last_score = best.score;
         self.tb = None; // root probing needs the only handle
         best
     }
@@ -361,7 +383,6 @@ impl SearchThread {
     #[inline(always)]
     fn correction(&self, b: &Board, i: usize) -> i32 {
         self.hist.correction(
-            &self.shared.corrections,
             b,
             self.stack[i - 1].piece_to,
             self.stack[i - 2].piece_to,
@@ -374,6 +395,28 @@ impl SearchThread {
     fn adjust_eval(&self, b: &Board, raw: i32, correction: i32) -> i32 {
         let v = raw * (220 - b.halfmove_clock.min(100) as i32) / 220;
         (v + correction).clamp(-WIN_BOUND + 1, WIN_BOUND - 1)
+    }
+
+    /// The opponent's last move was a quiet one, among the first `early` tried,
+    /// and we have a strong reply: make it less attractive as a follow-up.
+    fn punish_refuted(&mut self, i: usize, depth: i32, early: usize) {
+        let last = self.stack[i - 1];
+        if last.mv != 0 && last.count <= early && !moves::is_noisy(last.mv) {
+            let before = if i > OFFSET + 1 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
+            self.hist.update_cont(&before, last.piece_to, -stat_bonus(depth) * p::refuted_mul() / 1024);
+        }
+    }
+
+    /// Whether what is stored for the position after `m` supports a cutoff based
+    /// on `score`. Nothing stored counts as agreement.
+    fn next_agrees(&self, b: &mut Board, m: Move, score: i32, beta: i32) -> bool {
+        if m == 0 || is_decisive(score) || !movegen::is_pseudo_legal(b, m) {
+            return true;
+        }
+        b.make_move(m);
+        let next = if b.was_illegal() { None } else { self.shared.tt.probe(b.zobrist_hash) };
+        b.unmake_move(m);
+        next.is_none_or(|t| t.score == NONE || (score >= beta) == (-t.score >= beta))
     }
 
     fn update_pv(&mut self, ply: usize, m: Move) {
@@ -469,16 +512,21 @@ impl SearchThread {
         if !PV
             && excluded == 0
             && tt_score != NONE
-            && tt_depth >= depth
+            && tt_depth >= depth + (tt_score > beta) as i32
             && b.halfmove_clock < 90
             && (if tt_score >= beta { tt_bound.is_lower() } else { tt_bound.is_upper() })
+            // At low depth, a result that goes against expectations is not trusted.
+            && (cut_node == (tt_score >= beta) || depth > 4)
         {
             if tt_score >= beta && tt_move != 0 && !tt_noisy && movegen::is_pseudo_legal(b, tt_move) {
                 let prev = self.prev_moves(i);
                 let threats = movegen::threats(b, b.side_to_move.flip()).all;
                 self.hist.update_quiet(b, tt_move, &prev, threats, (120 * depth).min(1200));
+                self.punish_refuted(i, depth, 3);
             }
-            return tt_score;
+            if depth < 7 || self.next_agrees(b, tt_move, tt_score, beta) {
+                return tt_score;
+            }
         }
 
         // Tablebases. Results are exact only right after a zeroing move.
@@ -588,9 +636,9 @@ impl SearchThread {
         if reduction > 0 && !in_check && excluded == 0 && self.stack[i - 1].static_eval != NONE {
             // Positive if we are better off than before the move.
             let swing = self.stack[i - 1].static_eval + static_eval;
-            if reduction >= 3 && swing <= 0 {
+            if reduction >= 3 && swing <= p::hind_up() {
                 depth += 1;
-            } else if reduction >= 2 && depth >= 2 && swing > 166 {
+            } else if reduction >= 2 && depth >= 2 && swing > p::hind_down() {
                 depth -= 1;
             }
         }
@@ -598,7 +646,7 @@ impl SearchThread {
         // Whole-node pruning.
         if !PV && !in_check && excluded == 0 {
             // Razoring: hopeless even with a quiet move; let captures decide.
-            if depth <= 4 && eval + 300 + 280 * depth * depth < alpha {
+            if depth <= 4 && eval + p::razor_base() + p::razor_mul() * depth * depth < alpha {
                 let s = self.qsearch::<false>(b, alpha, alpha + 1, ply);
                 if s <= alpha && !is_decisive(s) {
                     return s;
@@ -612,22 +660,24 @@ impl SearchThread {
                 && !is_loss(beta)
                 && (tt_move == 0 || tt_noisy)
             {
-                let margin = 90 * (depth - improving as i32) + correction.abs() / 2;
+                let margin = p::rfp_mul() * (depth - improving as i32) + correction.abs() / 2;
                 if eval - margin.max(20) >= beta {
                     return beta + (eval - beta) / 3;
                 }
             }
 
-            // Null move: if passing still beats beta, a real move will too.
-            if self.stack[i - 1].mv != 0
+            // Null move: if passing still beats beta, a real move will too. Only
+            // worth trying where a cutoff is expected.
+            if cut_node
+                && self.stack[i - 1].mv != 0
                 && depth >= 3
                 && eval >= beta
-                && static_eval >= beta - 18 * depth + 160
+                && static_eval >= beta - p::nmp_depth() * depth + p::nmp_off()
                 && !is_loss(beta)
                 && ply >= self.nmp_min_ply
                 && b.has_non_pawn_material(b.side_to_move)
             {
-                let r = 4 + depth / 3 + ((eval - beta) / 200).min(3);
+                let r = p::nmp_base() / 1024 + depth / 3 + ((eval - beta) / p::nmp_eval_div()).min(3);
                 self.stack[i].mv = 0;
                 self.stack[i].piece_to = NO_MOVE;
                 let undo = b.make_null_move();
@@ -654,7 +704,7 @@ impl SearchThread {
 
             // ProbCut: a capture that beats beta by a margin at reduced depth
             // will almost surely beat beta at full depth.
-            let pc_beta = beta + 220 - 60 * improving as i32;
+            let pc_beta = beta + p::probcut() - p::probcut_imp() * improving as i32;
             if depth >= 5
                 && !is_decisive(beta)
                 && !(tt_score != NONE && tt_depth >= depth - 3 && tt_score < pc_beta)
@@ -693,6 +743,19 @@ impl SearchThread {
             depth -= 1;
         }
 
+        // An earlier, slightly shallower search already found us far ahead.
+        let far = beta + p::small_probcut();
+        if !PV
+            && tt_score != NONE
+            && tt_score >= far
+            && tt_bound.is_lower()
+            && tt_depth >= depth - 4
+            && !is_decisive(beta)
+            && !is_decisive(tt_score)
+        {
+            return far;
+        }
+
         let prev = self.prev_moves(i);
         let mut picker = MovePicker::new(b, tt_move, prev, threats, ply);
         let mut best_move = 0;
@@ -722,7 +785,7 @@ impl SearchThread {
 
             // Per-move pruning, once a non-losing line exists.
             if !root && has_pieces && !is_loss(best) {
-                let lmr_depth = (depth - 1 - (r - history / 14) / 1024).max(0);
+                let lmr_depth = (depth - 1 - (r - history * 16 / p::prune_hist()) / 1024).max(0);
                 if !noisy {
                     if count as i32 >= (4 + depth * depth) / (2 - improving as i32) {
                         picker.skip_quiets = true;
@@ -730,16 +793,16 @@ impl SearchThread {
                     if !in_check
                         && !check
                         && lmr_depth <= 9
-                        && static_eval + 140 + 110 * lmr_depth <= alpha
+                        && static_eval + p::fut_base() + p::fut_mul() * lmr_depth <= alpha
                         && !is_win(alpha)
                     {
                         picker.skip_quiets = true;
                         continue;
                     }
-                    if depth <= 5 && history < -4200 * depth {
+                    if depth <= 5 && history < -p::hist_prune() * depth {
                         continue;
                     }
-                    if !see_ge(b, m, -26 * lmr_depth * lmr_depth) {
+                    if !see_ge(b, m, -p::see_quiet() * lmr_depth * lmr_depth) {
                         continue;
                     }
                 } else if picker.stage != Stage::GoodNoisy || depth <= 7 {
@@ -747,12 +810,12 @@ impl SearchThread {
                         && !check
                         && lmr_depth <= 6
                         && moves::is_capture(m)
-                        && static_eval + 250 + 230 * lmr_depth + crate::see::gain(b, m) + history / 9 <= alpha
+                        && static_eval + p::capfut_base() + p::capfut_mul() * lmr_depth + crate::see::gain(b, m) + history / 9 <= alpha
                         && !is_win(alpha)
                     {
                         continue;
                     }
-                    if !see_ge(b, m, -(165 * depth + history / 30).max(0)) {
+                    if !see_ge(b, m, -(p::see_noisy() * depth + history / 30).max(0)) {
                         continue;
                     }
                 }
@@ -770,7 +833,7 @@ impl SearchThread {
                 && !is_decisive(tt_score)
                 && ply < 2 * self.root_depth as usize
             {
-                let s_beta = tt_score - depth * (3 + 2 * (tt_pv && !PV) as i32) / 2;
+                let s_beta = tt_score - depth * (p::se_margin() + 32 * (tt_pv && !PV) as i32) / 32;
                 self.stack[i].excluded = m;
                 let s = self.search::<false>(b, s_beta - 1, s_beta, (depth - 1) / 2, ply, cut_node);
                 self.stack[i].excluded = 0;
@@ -779,8 +842,8 @@ impl SearchThread {
                 }
                 if s < s_beta {
                     ext = 1;
-                    if !PV && s < s_beta - 24 && self.stack[i].double_ext < 12 {
-                        ext = 2 + (!noisy && s < s_beta - 120) as i32;
+                    if !PV && s < s_beta - p::se_double() && self.stack[i].double_ext < 12 {
+                        ext = 2 + (!noisy && s < s_beta - p::se_triple()) as i32;
                         self.stack[i].double_ext += 1;
                     }
                 } else if s >= beta && !is_decisive(s) {
@@ -798,27 +861,39 @@ impl SearchThread {
                 continue;
             }
             count += 1;
+            self.stack[i].count = count;
             let mut new_depth = depth - 1 + ext;
 
             let mut s = NONE;
             if depth >= 2 && count > 1 + root as usize {
-                r += 300;
+                r += p::lmr_off();
                 r -= 1024 * PV as i32;
-                r -= 900 * tt_pv as i32;
-                r += 1900 * cut_node as i32;
-                r += 900 * (tt_noisy && !noisy) as i32;
-                r += 600 * !improving as i32;
-                r += 900 * (self.stack[i + 1].cutoffs > 2) as i32;
-                r -= 900 * b.in_check() as i32;
+                r += p::lmr_cut() * cut_node as i32 + p::lmr_no_move() * (cut_node && tt_move == 0) as i32;
+                if tt_pv {
+                    r -= p::lmr_ttpv();
+                    r -= p::lmr_pv_deep() * (tt_score != NONE && tt_depth >= depth) as i32;
+                    r -= p::lmr_pv_high() * (tt_score != NONE && tt_score > alpha) as i32;
+                }
+                // The stored result says little good about this node, or little at all.
+                r += p::lmr_tt_low() * (tt_score != NONE && tt_score <= alpha) as i32;
+                r += p::lmr_tt_shallow() * (tt_score != NONE && tt_depth < depth) as i32;
+                if !noisy && !in_check && !is_decisive(alpha) {
+                    // The further behind, the less a quiet move will help.
+                    r += p::lmr_behind() * (alpha - eval).clamp(-64, 96) / 16;
+                }
+                r += p::lmr_ttcap() * (tt_noisy && !noisy) as i32;
+                r += p::lmr_imp() * !improving as i32;
+                r += p::lmr_cutoff() * (self.stack[i + 1].cutoffs > 2) as i32;
+                r -= p::lmr_check() * b.in_check() as i32;
                 r -= correction.abs() * 6;
-                r -= if noisy { 700 + history / 12 } else { history / 12 };
+                r -= history * 16 / p::lmr_hist() + p::lmr_noisy() * noisy as i32;
 
                 let d = (new_depth - r / 1024).clamp(1, new_depth.max(1) + (PV || cut_node) as i32 * (r < -1024) as i32);
                 self.stack[i].reduction = new_depth - d;
                 s = -self.search::<false>(b, -alpha - 1, -alpha, d, ply + 1, true);
                 self.stack[i].reduction = 0;
                 if s > alpha && d < new_depth {
-                    new_depth += (s > best + 50) as i32;
+                    new_depth += (s > best + p::deeper()) as i32;
                     new_depth -= (s < best + 8) as i32;
                     if d < new_depth {
                         s = -self.search::<false>(b, -alpha - 1, -alpha, new_depth, ply + 1, !cut_node);
@@ -829,7 +904,13 @@ impl SearchThread {
                     }
                 }
             } else if !PV || count > 1 {
-                s = -self.search::<false>(b, -alpha - 1, -alpha, new_depth, ply + 1, !cut_node);
+                // No stored move, and other signs that this node matters little.
+                r += p::lmr_cut() * cut_node as i32 + p::lmr_no_move() * (cut_node && tt_move == 0) as i32;
+                r += p::lmr_imp() * !improving as i32;
+                r += p::lmr_cutoff() * (self.stack[i + 1].cutoffs > 2) as i32;
+                r -= p::lmr_ttpv() * tt_pv as i32;
+                let less = (tt_move == 0 && r > p::full_reduce()) as i32;
+                s = -self.search::<false>(b, -alpha - 1, -alpha, new_depth - less, ply + 1, !cut_node);
             }
             if PV && (count == 1 || s > alpha) {
                 s = -self.search::<true>(b, -beta, -alpha, new_depth, ply + 1, false);
@@ -845,6 +926,7 @@ impl SearchThread {
                     rm.nodes += spent;
                 }
                 if count == 1 || s > alpha {
+                    self.best_changes += (count > 1) as i32 as f64;
                     self.root_score = s;
                 }
             }
@@ -897,6 +979,9 @@ impl SearchThread {
                     self.hist.update_low_ply(ply, m, malus);
                 }
             }
+            if !root {
+                self.punish_refuted(i, depth, 1);
+            }
             for &m in noisies.as_slice() {
                 self.hist.update_capture(b, m, threats.all, malus);
             }
@@ -904,7 +989,7 @@ impl SearchThread {
             // Everything failed low: the opponent's last move was a good one.
             let last = self.stack[i - 1];
             if moves::is_noisy(last.mv) {
-                self.hist.update_capture_for(last.piece_to, last.victim, last.mv, last.threats, stat_bonus(depth) / 2);
+                self.hist.update_capture_for(last.piece_to, last.victim, last.mv, last.threats, stat_bonus(depth) * p::capture_mul() / 1024);
             } else if last.mv != 0 {
                 let before = if ply >= 2 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
                 self.hist.update_cont(&before, last.piece_to, stat_bonus(depth));
@@ -942,7 +1027,6 @@ impl SearchThread {
                 && !(bound == Bound::Upper && best >= static_eval)
             {
                 self.hist.update_correction(
-                    &self.shared.corrections,
                     b,
                     self.stack[i - 1].piece_to,
                     self.stack[i - 2].piece_to,
@@ -1022,11 +1106,13 @@ impl SearchThread {
                 return if is_decisive(best) || is_decisive(beta) { best } else { (best + beta) / 2 };
             }
             alpha = alpha.max(best);
-            futility = s + 220;
+            futility = s + p::qs_fut();
         } else {
             self.stack[i].static_eval = NONE;
         }
 
+        let recapture = if self.stack[i - 1].mv != 0 { moves::to_sq(self.stack[i - 1].mv) } else { 64 };
+        let mut tried = 0;
         let mut picker = if in_check {
             MovePicker::new(b, tt_move, self.prev_moves(i), movegen::threats(b, b.side_to_move.flip()), ply)
         } else {
@@ -1043,6 +1129,11 @@ impl SearchThread {
                         continue;
                     }
                 } else if !movegen::gives_direct_check(b, m) {
+                    // Only the most promising captures, and recaptures, are tried.
+                    tried += 1;
+                    if tried > p::qs_moves() && moves::to_sq(m) != recapture {
+                        continue;
+                    }
                     if futility + crate::see::gain(b, m) <= alpha {
                         best = best.max(futility + crate::see::gain(b, m));
                         continue;
@@ -1094,7 +1185,7 @@ impl SearchThread {
 
 #[inline(always)]
 fn stat_bonus(depth: i32) -> i32 {
-    (170 * depth - 60).clamp(0, 1700)
+    (p::bonus_mul() * depth - 60).clamp(0, p::bonus_max())
 }
 
 /// Moves already searched at a node, for history penalties.

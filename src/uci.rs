@@ -58,6 +58,7 @@ pub fn main_loop() {
                 break;
             }
             Some("stop") => {
+                crate::HOLD.store(false, Relaxed);
                 stop.store(true, Relaxed);
                 continue;
             }
@@ -65,7 +66,13 @@ pub fn main_loop() {
                 println!("readyok");
                 continue;
             }
+            Some("ponderhit") => {
+                crate::HOLD.store(false, Relaxed);
+                continue;
+            }
             Some("go") => {
+                let hold = line.split_whitespace().any(|w| w == "ponder" || w == "infinite");
+                crate::HOLD.store(hold, Relaxed);
                 stop.store(false, Relaxed);
                 crate::SEARCHING.store(true, Relaxed);
             }
@@ -78,6 +85,7 @@ pub fn main_loop() {
     if pending_quit {
         stop.store(true, Relaxed);
     }
+    crate::HOLD.store(false, Relaxed);
     // On plain end-of-input (piped commands) queued searches finish normally.
     drop(tx);
     let _ = worker.join();
@@ -94,8 +102,14 @@ impl Engine {
                 println!("option name Hash type spin default {DEFAULT_HASH} min 1 max 65536");
                 println!("option name Clear Hash type button");
                 println!("option name OwnBook type check default true");
+                println!("option name Ponder type check default false");
                 println!("option name SyzygyPath type string default <empty>");
                 println!("option name Move Overhead type spin default {DEFAULT_OVERHEAD} min 0 max 5000");
+                if cfg!(feature = "tune") {
+                    for (name, v, min, max, _) in crate::params::LIST {
+                        println!("option name {name} type spin default {v} min {min} max {max}");
+                    }
+                }
                 println!("uciok");
             }
             Some("isready") => println!("readyok"),
@@ -127,6 +141,13 @@ impl Engine {
             ("ownbook", _) => self.own_book = value.eq_ignore_ascii_case("true"),
             ("move overhead", Some(n)) => self.overhead = n.min(5000) as u64,
             ("syzygypath", _) if !value.is_empty() && value != "<empty>" => syzygy::init_global_syzygy(value),
+            #[cfg(feature = "tune")]
+            _ => {
+                if let Ok(v) = value.parse() {
+                    crate::params::set(name, v);
+                }
+            }
+            #[cfg(not(feature = "tune"))]
             _ => {}
         }
     }
@@ -190,6 +211,7 @@ impl Engine {
         if self.own_book && !analysis {
             if let Some(m) = self.book_move() {
                 println!("info string Book move");
+                wait_for_release();
                 println!("bestmove {}", format(m));
                 return;
             }
@@ -197,6 +219,7 @@ impl Engine {
         if !analysis {
             if let Some((m, wdl)) = syzygy::root_move(&mut self.board) {
                 println!("info depth 1 score cp {} pv {}", wdl * 20000, format(m));
+                wait_for_release();
                 println!("bestmove {}", format(m));
                 return;
             }
@@ -204,14 +227,25 @@ impl Engine {
 
         let tm = TimeManager::new(&clock, self.overhead, self.board.fullmove_number);
         let r = self.pool.search(&self.board, depth, tm, false);
-        // `go infinite` must not answer before `stop`.
-        while analysis && !self.pool.shared.stop.load(Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for_release();
         match r.pv.first() {
-            Some(&m) => println!("bestmove {}", format(m)),
+            Some(&m) => match self.expected_reply(m, r.pv.get(1).copied()) {
+                Some(reply) => println!("bestmove {} ponder {}", format(m), format(reply)),
+                None => println!("bestmove {}", format(m)),
+            },
             None => println!("bestmove 0000"),
         }
+    }
+
+    /// The move to ponder on after `m`: from the line found, or else from the
+    /// transposition table.
+    fn expected_reply(&mut self, m: Move, found: Option<Move>) -> Option<Move> {
+        self.board.make_move(m);
+        let stored = || self.pool.shared.tt.probe(self.board.zobrist_hash).map(|t| t.mv);
+        let reply = found.or_else(stored);
+        let reply = reply.filter(|r| legal_moves(&mut self.board).contains(r));
+        self.board.unmake_move(m);
+        reply
     }
 
     fn book_move(&mut self) -> Option<Move> {
@@ -231,5 +265,12 @@ impl Engine {
                 && is_promotion(m) == is_promotion(bm)
                 && (!is_promotion(m) || promotion_piece(m) == promotion_piece(bm))
         })
+    }
+}
+
+/// Holds back the answer to `go infinite` and `go ponder`.
+fn wait_for_release() {
+    while crate::HOLD.load(Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

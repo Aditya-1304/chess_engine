@@ -1,6 +1,6 @@
 //! Lazy SMP: all threads search the same root and share the transposition table.
 use crate::board::Board;
-use crate::history::SharedCorrections;
+use crate::history::{Histories, SharedHistories};
 use crate::moves::Move;
 use crate::search::{SearchResult, SearchThread, WIN_BOUND};
 use crate::timeman::TimeManager;
@@ -21,7 +21,7 @@ impl<T> std::ops::Deref for Padded<T> {
 
 pub struct SharedState {
     pub tt: TranspositionTable,
-    pub corrections: SharedCorrections,
+    pub histories: Arc<SharedHistories>,
     pub stop: Arc<AtomicBool>,
     pub nodes: Padded<AtomicU64>,
     /// Threads that currently think enough time has been spent.
@@ -33,7 +33,7 @@ impl SharedState {
     fn new(threads: usize, hash_mb: usize, stop: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(SharedState {
             tt: TranspositionTable::new(hash_mb),
-            corrections: SharedCorrections::new(threads),
+            histories: Arc::new(SharedHistories::new(threads)),
             stop,
             nodes: Padded(AtomicU64::new(0)),
             stop_votes: Padded(AtomicUsize::new(0)),
@@ -143,9 +143,10 @@ impl ThreadPool {
 
     pub fn clear(&mut self) {
         self.shared.tt.clear();
-        self.shared.corrections.clear();
+        self.shared.histories.clear();
         for t in &mut self.threads {
-            t.hist = crate::history::Histories::new();
+            t.hist = Histories::new(Arc::clone(&self.shared.histories));
+            t.last_score = crate::search::NONE;
         }
     }
 
