@@ -436,6 +436,19 @@ impl Board {
         hash
     }
 
+    /// Hash of the position after `m`, to fetch its table entry early. Wrong for
+    /// castling, en passant and promotions, and when the old en passant square or
+    /// castling rights were hashed and change.
+    #[inline(always)]
+    pub fn likely_key_after(&self, m: Move) -> ZHash {
+        let keys = zobrist::keys();
+        let (from, to) = (moves::from_sq(m) as usize, moves::to_sq(m) as usize);
+        let key = |piece: u8, sq: usize| keys.pieces[(piece % 6) as usize][(piece / 6) as usize][sq];
+        let (piece, target) = (self.piece_on[from], self.piece_on[to]);
+        let taken = if target == EMPTY_PIECE { 0 } else { key(target, to) };
+        self.zobrist_hash ^ keys.side_to_move ^ key(piece, from) ^ key(piece, to) ^ taken
+    }
+
     pub fn make_move(&mut self, m: Move) {
         let keys = zobrist::keys();
         let mut hash = self.zobrist_hash;
@@ -561,7 +574,7 @@ impl Board {
         self.side_to_move = them;
         self.zobrist_hash = hash;
 
-        self.nnue.push(nnue::Position::of(self));
+        self.nnue.push(&self.pieces, &self.piece_on, &self.king_sq);
     }
 
     pub fn unmake_move(&mut self, m: Move) {

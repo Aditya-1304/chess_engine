@@ -135,7 +135,46 @@ pub fn victim(b: &Board, m: Move) -> usize {
     b.piece_type_on(moves::to_sq(m)).unwrap_or(PieceType::Pawn) as usize
 }
 
+/// The table rows that apply to every quiet move of one position, looked up once.
+pub struct QuietRows<'a> {
+    main: &'a [[i16; 4096]; 4],
+    pawn: &'a [AtomicI16; PIECE_TO],
+    cont: [&'a [AtomicI16; PIECE_TO]; 4],
+    threats: Bitboard,
+}
+
+impl QuietRows<'_> {
+    /// Ordering score of a quiet move, near-root statistics aside.
+    #[inline(always)]
+    pub fn order(&self, m: Move, pt: PieceTo) -> i32 {
+        let cont = |i: usize| self.cont[i][pt].load(Relaxed) as i32;
+        2 * (self.main(m) + self.pawn(pt) + cont(0) + cont(1)) + cont(2) + cont(3)
+    }
+
+    #[inline(always)]
+    fn main(&self, m: Move) -> i32 {
+        self.main[danger(m, self.threats)][(m & 0xFFF) as usize] as i32
+    }
+
+    #[inline(always)]
+    fn pawn(&self, pt: PieceTo) -> i32 {
+        self.pawn[pt].load(Relaxed) as i32
+    }
+}
+
 impl Histories {
+    /// `prev` holds the moves made 1, 2, 4 and 6 plies ago.
+    #[inline(always)]
+    pub fn quiet_rows(&self, b: &Board, prev: &[PieceTo; 4], threats: Bitboard) -> QuietRows<'_> {
+        let cont = &self.shared.cont;
+        QuietRows {
+            main: &self.own.main[b.side_to_move as usize],
+            pawn: self.shared.pawn_row(b),
+            cont: [&cont[prev[0]], &cont[prev[1]], &cont[prev[2]], &cont[prev[3]]],
+            threats,
+        }
+    }
+
     pub fn new(shared: Arc<SharedHistories>) -> Self {
         // SAFETY: all fields are integers; zero is valid. Boxed directly because
         // the struct is far too large for the stack.

@@ -611,6 +611,7 @@ impl SearchThread {
     #[inline(always)]
     fn make(&mut self, b: &mut Board, m: Move, i: usize) -> bool {
         let (pt, victim) = (piece_to(b, m), victim(b, m));
+        self.shared.tt.prefetch(b.likely_key_after(m));
         b.make_move(m);
         if b.was_illegal() {
             b.unmake_move(m);
@@ -941,6 +942,9 @@ impl SearchThread {
             }
         }
 
+        // Already good enough counts as improving from here on.
+        let improving = improving || !in_check && static_eval >= beta;
+
         // Internal iterative reduction: without a TT move this node is either
         // unimportant or will be revisited with one.
         if (PV || cut_node) && depth >= 5 && tt_move == 0 && excluded == 0 {
@@ -972,13 +976,14 @@ impl SearchThread {
         let us = b.side_to_move;
         let has_pieces = b.has_non_pawn_material(us);
 
+        let checks = movegen::CheckSquares::new(b);
         while let Some(m) = picker.next(b, &self.hist) {
             if m == excluded || root && !self.wanted(m) {
                 continue;
             }
             let noisy = moves::is_noisy(m);
             let pt = piece_to(b, m);
-            let check = movegen::gives_direct_check(b, m);
+            let check = checks.given_by(b, m);
             let history = if noisy {
                 self.hist.capture(b, m, threats.all)
             } else {
@@ -996,12 +1001,12 @@ impl SearchThread {
                     if count as i32 >= (4 + depth * depth) / (2 - improving as i32) {
                         picker.skip_quiets = true;
                     }
-                    if !in_check
-                        && !check
-                        && lmr_depth <= 9
-                        && static_eval + p::fut_base() + p::fut_mul() * lmr_depth <= alpha
-                        && !is_win(alpha)
-                    {
+                    let hope = static_eval + p::fut_base() + p::fut_mul() * lmr_depth;
+                    if !in_check && !check && lmr_depth <= 9 && hope <= alpha && !is_win(alpha) {
+                        // The skipped moves might have scored this much.
+                        if !is_decisive(best) {
+                            best = best.max(hope);
+                        }
                         picker.skip_quiets = true;
                         continue;
                     }
@@ -1412,6 +1417,9 @@ impl SearchThread {
 
         if in_check && count == 0 {
             return -MATE + ply as i32;
+        }
+        if best > beta && !is_decisive(best) && !is_decisive(beta) {
+            best = (best + beta) / 2;
         }
         self.shared.tt.store(hash, TTData {
             mv: best_move,

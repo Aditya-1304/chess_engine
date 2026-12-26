@@ -72,7 +72,7 @@ params! {
     bonus_mul = 170, 80, 300, 14;
     bonus_max = 1700, 800, 3000, 130;
     qs_moves = 3, 1, 8, 1;
-    nmp_base = 4096, 2500, 8000, 300;
+    nmp_base = 6144, 2500, 8000, 300;
     rfp_depth = 18, 6, 24, 1;
     raise_cut = 3, 1, 3, 1;
     lmr_gain = 256, 0, 800, 40;

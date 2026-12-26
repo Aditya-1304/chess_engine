@@ -65,7 +65,7 @@ struct Layers {
 pub struct Network {
     biases: [i16; WIDTH],
     piece_weights: [[i16; WIDTH]; PIECE_INPUTS],
-    relation_weights: [[i8; WIDTH]; RELATION_INPUTS],
+    relation_weights: [[u8; WIDTH]; RELATION_INPUTS],
     piece_psqt: [[i32; BUCKETS]; PIECE_INPUTS],
     relation_psqt: [[i32; BUCKETS]; RELATION_INPUTS],
     layers: [Layers; BUCKETS],
@@ -114,19 +114,22 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         let mut bytes = self.take(len)?.iter();
         for i in 0..count {
-            let (mut value, mut shift) = (0i32, 0);
-            loop {
-                let byte = *bytes.next().ok_or(io::ErrorKind::UnexpectedEof)?;
-                if shift > 28 {
-                    return Err(bad("damaged NNUE file"));
-                }
-                value |= ((byte & 0x7F) as i32) << shift;
-                shift += 7;
-                if byte & 0x80 == 0 {
-                    if shift < 32 && byte & 0x40 != 0 {
-                        value |= -1 << shift;
+            let mut byte = *bytes.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+            // Most numbers take one byte, of which bit 6 is the sign.
+            let mut value = ((byte as i8) << 1 >> 1) as i32;
+            let mut shift = 7;
+            if byte & 0x80 != 0 {
+                value = (byte & 0x7F) as i32;
+                while byte & 0x80 != 0 {
+                    byte = *bytes.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+                    if shift > 28 {
+                        return Err(bad("damaged NNUE file"));
                     }
-                    break;
+                    // Only the last byte holds the sign, so drop what the one
+                    // before it filled in above its seven bits.
+                    let low = value & ((1 << shift) - 1);
+                    value = (((byte as i8) << 1 >> 1) as i32) << shift | low;
+                    shift += 7;
                 }
             }
             store(i, value);
@@ -151,6 +154,17 @@ const fn column(i: usize) -> usize {
     }
 }
 
+/// Where a relation weight for accumulator column `c` is stored in its row. Bytes
+/// 2i and 2i + 1 of every 32 belong to columns i and 16 + i, and even bytes have
+/// their top bit flipped. A 16-bit word of a row is then `256 * odd + even + 128`,
+/// and sums of whole words can be taken apart again; see `update_avx2`.
+#[inline(always)]
+const fn relation_byte(c: usize) -> usize {
+    c / 32 * 32 + c % 16 * 2 + c % 32 / 16
+}
+
+const EVEN_FLIP: u8 = 0x80;
+
 impl Network {
     pub fn load(path: &str) -> io::Result<Box<Self>> {
         let file = std::fs::read(path)?;
@@ -169,10 +183,14 @@ impl Network {
 
         let _hash = r.u32()?;
         r.leb128(WIDTH, |i, v| net.biases[column(i)] = v as i16)?;
+        let places: Vec<(usize, u8)> = (0..WIDTH)
+            .map(|i| relation_byte(column(i)))
+            .map(|at| (at, if at % 2 == 0 { EVEN_FLIP } else { 0 }))
+            .collect();
         for part in [0..THREAT_INPUTS, THREAT_INPUTS..RELATION_INPUTS] {
             for row in &mut net.relation_weights[part.clone()] {
-                for (i, &b) in r.take(WIDTH)?.iter().enumerate() {
-                    row[column(i)] = b as i8;
+                for (&b, &(at, flip)) in r.take(WIDTH)?.iter().zip(&places) {
+                    row[at] = b ^ flip;
                 }
             }
             let psqt = &mut net.relation_psqt[part];
@@ -231,7 +249,11 @@ fn use_huge_pages(net: &mut Network) {
 /// Pieces are encoded as `color * 6 + type`, like `Board::piece_on`.
 #[inline(always)]
 fn seen_by(side: usize, piece: u8) -> usize {
-    if side == 0 { piece as usize } else { (piece as usize + 6) % 12 }
+    const SEEN: [[u8; 16]; 2] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0],
+        [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0],
+    ];
+    SEEN[side][(piece & 15) as usize] as usize
 }
 
 /// XOR mask that turns squares to `side`'s view, with its king on files a-d.
@@ -246,8 +268,9 @@ fn piece_index(side: usize, king: Square, sq: Square, piece: u8) -> usize {
     let flip = orientation(side, king) ^ 7;
     let k = (king ^ flip) as usize;
     let bucket = (7 - k / 8) * 4 + (7 - k % 8);
-    let p = seen_by(side, piece);
-    let kind = if p % 6 == KING { 10 } else { p % 6 * 2 + p / 6 };
+    // Ours and theirs alternate, except that all kings share one kind.
+    const KIND: [u8; 16] = [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 10, 0, 0, 0, 0];
+    let kind = KIND[seen_by(side, piece)] as usize;
     bucket * KING_BUCKET_SIZE + kind * 64 + (sq ^ flip) as usize
 }
 
@@ -359,16 +382,19 @@ type Pieces = [[Bitboard; 2]; 6];
 
 /// What the inputs depend on, kept with every accumulator.
 #[derive(Clone)]
-pub struct Position {
+struct Position {
     pieces: Pieces,
     piece_on: [u8; 64],
     kings: [Square; 2],
 }
 
 impl Position {
+    /// Copies field by field, straight to its place.
     #[inline(always)]
-    pub fn of(b: &Board) -> Self {
-        Position { pieces: b.pieces, piece_on: b.piece_on, kings: b.king_sq }
+    fn set(&mut self, pieces: &Pieces, piece_on: &[u8; 64], kings: &[Square; 2]) {
+        self.pieces = *pieces;
+        self.piece_on = *piece_on;
+        self.kings = *kings;
     }
 
     #[inline(always)]
@@ -406,8 +432,8 @@ impl Iterator for Bits {
     }
 }
 
-/// A list that is never cleared to zero. Pushing past the end panics, but no
-/// position comes close: 32 pieces give at most 240 threats and 120 pairs.
+/// A list that is never cleared to zero. Pushing is unchecked: even on a board full
+/// of pieces, 64 squares give at most 512 threats and 48 pawns at most 408 pairs.
 #[derive(Clone)]
 struct List<T, const N: usize> {
     len: usize,
@@ -415,33 +441,49 @@ struct List<T, const N: usize> {
 }
 
 impl<T: Copy, const N: usize> List<T, N> {
-    fn new(fill: T) -> Self {
+    const fn new(fill: T) -> Self {
         List { len: 0, items: [fill; N] }
     }
     #[inline(always)]
     fn push(&mut self, item: T) {
-        self.items[self.len] = item;
-        self.len += 1;
+        self.push_if(true, item);
+    }
+    /// Without a branch, as `keep` is hard to predict.
+    #[inline(always)]
+    fn push_if(&mut self, keep: bool, item: T) {
+        debug_assert!(self.len < N);
+        // SAFETY: see above, no list gets near its capacity.
+        unsafe { *self.items.get_unchecked_mut(self.len) = item };
+        self.len += keep as usize;
     }
     #[inline(always)]
     fn as_slice(&self) -> &[T] {
-        &self.items[..self.len]
+        // SAFETY: as above.
+        unsafe { self.items.get_unchecked(..self.len) }
     }
 }
 
+type Threats = List<Threat, 1024>;
+/// Removed inputs in `[0]`, added ones in `[1]`.
+type Changes<const N: usize> = [List<u16, N>; 2];
+
 const NO_THREAT: Threat = Threat { attacker: 0, from: 0, attacked: 0, to: 0 };
 
-/// Working memory for one update; `[0]` holds removals and `[1]` additions.
+/// Working memory for one update.
 #[derive(Clone)]
 struct Scratch {
-    threats: [List<Threat, 1024>; 2],
+    /// Gone and new threats.
+    threats: [Threats; 2],
     /// Every threat on the board, for starting from scratch.
-    all_threats: List<Threat, 1024>,
-    relations: [List<u16, 2048>; 2],
-    pieces: [List<u16, 64>; 2],
+    all_threats: Threats,
+    /// Per side.
+    relations: [Changes<1024>; 2],
+    pieces: [Changes<64>; 2],
+    /// For bringing the cache up to date.
+    cached: Changes<64>,
 }
 
-fn list_threats(pos: &Position, out: &mut List<Threat, 1024>) {
+fn list_threats(pos: &Position, out: &mut Threats) {
     let occupied = pos.occupied();
     let targets = pos.targets();
     for pt in PAWN..KING {
@@ -454,7 +496,7 @@ fn list_threats(pos: &Position, out: &mut List<Threat, 1024>) {
 }
 
 #[inline(always)]
-fn push_threats(pos: &Position, from: Square, to: Bitboard, out: &mut List<Threat, 1024>) {
+fn push_threats(pos: &Position, from: Square, to: Bitboard, out: &mut Threats) {
     let attacker = pos.piece_on[from as usize];
     for to in Bits(to) {
         out.push(Threat { attacker, from, attacked: pos.piece_on[to as usize], to });
@@ -463,35 +505,51 @@ fn push_threats(pos: &Position, from: Square, to: Bitboard, out: &mut List<Threa
 
 /// Lists the threats that exist only in `old` and only in `new`. `changed` are the
 /// squares whose contents differ.
-fn changed_threats(old: &Position, new: &Position, changed: Bitboard, out: &mut [List<Threat, 1024>; 2]) {
+fn changed_threats(old: &Position, new: &Position, changed: Bitboard, out: &mut [Threats; 2]) {
     let occupied = [old.occupied(), new.occupied()];
     let targets = [old.targets(), new.targets()];
 
-    // Unchanged pieces whose threats can differ: those that see a changed square.
-    let (knights, diagonal, straight) = (
-        new.both(KNIGHT),
-        new.both(BISHOP) | new.both(QUEEN),
-        new.both(ROOK) | new.both(QUEEN),
-    );
-    let mut seers = 0;
+    // Threats by unchanged pawns and knights differ only on the changed squares.
+    let still = !changed;
     for sq in Bits(changed) {
-        seers |= movegen::knight_attacks(sq) & knights;
-        seers |= movegen::pawn_attacks(Color::Black, sq) & new.pieces[PAWN][0];
-        seers |= movegen::pawn_attacks(Color::White, sq) & new.pieces[PAWN][1];
-        for occ in occupied {
-            seers |= movegen::get_bishop_attacks(sq, occ) & diagonal;
-            seers |= movegen::get_rook_attacks(sq, occ) & straight;
+        for (i, pos) in [old, new].into_iter().enumerate() {
+            let seen = |pt: usize| (targets[i][pt] >> sq & 1).wrapping_neg();
+            let mut from = movegen::knight_attacks(sq) & new.both(KNIGHT) & seen(KNIGHT);
+            from |= movegen::pawn_attacks(Color::Black, sq) & new.pieces[PAWN][0] & seen(PAWN);
+            from |= movegen::pawn_attacks(Color::White, sq) & new.pieces[PAWN][1] & seen(PAWN);
+            for from in Bits(from & still) {
+                let attacker = new.piece_on[from as usize];
+                out[i].push(Threat { attacker, from, attacked: pos.piece_on[sq as usize], to: sq });
+            }
         }
     }
-    for from in Bits(seers & !changed) {
-        let piece = new.piece_on[from as usize];
-        let pt = (piece % 6) as usize;
-        let before = attacks(piece, from, occupied[0]) & targets[0][pt];
-        let after = attacks(piece, from, occupied[1]) & targets[1][pt];
-        let same = before & after & !changed;
-        push_threats(old, from, before & !same, &mut out[0]);
-        push_threats(new, from, after & !same, &mut out[1]);
+
+    // Unchanged sliders can also look further, or less far, than before. That
+    // takes a changed square in sight.
+    let (mut diagonal, mut straight) = (0, 0);
+    for sq in Bits(changed) {
+        for occ in occupied {
+            diagonal |= movegen::get_bishop_attacks(sq, occ);
+            straight |= movegen::get_rook_attacks(sq, occ);
+        }
     }
+    let mut compare = |from: Square, reach: [Bitboard; 2], pt: usize| {
+        let (before, after) = (reach[0] & targets[0][pt], reach[1] & targets[1][pt]);
+        let same = before & after & still;
+        push_threats(old, from, before ^ same, &mut out[0]);
+        push_threats(new, from, after ^ same, &mut out[1]);
+    };
+    for from in Bits(diagonal & new.both(BISHOP) & still) {
+        compare(from, occupied.map(|occ| movegen::get_bishop_attacks(from, occ)), BISHOP);
+    }
+    for from in Bits(straight & new.both(ROOK) & still) {
+        compare(from, occupied.map(|occ| movegen::get_rook_attacks(from, occ)), ROOK);
+    }
+    for from in Bits((diagonal | straight) & new.both(QUEEN) & still) {
+        compare(from, occupied.map(|occ| attacks(QUEEN as u8, from, occ)), QUEEN);
+    }
+
+    // Changed squares: everything the old piece did is gone, all of the new one is new.
     for (i, pos) in [old, new].into_iter().enumerate() {
         for from in Bits(changed & occupied[i]) {
             let piece = pos.piece_on[from as usize];
@@ -502,7 +560,7 @@ fn changed_threats(old: &Position, new: &Position, changed: Bitboard, out: &mut 
 }
 
 /// Pairs in which at least one pawn is in `subject`.
-fn push_pairs(side: usize, orient: u8, pawns: &[Bitboard; 2], subject: Bitboard, out: &mut List<u16, 2048>) {
+fn push_pairs(side: usize, orient: u8, pawns: &[Bitboard; 2], subject: Bitboard, out: &mut List<u16, 1024>) {
     let mut partners = pawns[0] | pawns[1];
     for a in Bits(subject) {
         partners &= !(1 << a);
@@ -574,8 +632,9 @@ impl NnueState {
             scratch: Box::new(Scratch {
                 threats: [List::new(NO_THREAT), List::new(NO_THREAT)],
                 all_threats: List::new(NO_THREAT),
-                relations: [List::new(0), List::new(0)],
-                pieces: [List::new(0), List::new(0)],
+                relations: [[const { List::new(0) }; 2], [const { List::new(0) }; 2]],
+                pieces: [[const { List::new(0) }; 2], [const { List::new(0) }; 2]],
+                cached: [const { List::new(0) }; 2],
             }),
         }
     }
@@ -587,13 +646,13 @@ impl NnueState {
     }
 
     #[inline(always)]
-    pub fn push(&mut self, pos: Position) {
+    pub fn push(&mut self, pieces: &[[Bitboard; 2]; 6], piece_on: &[u8; 64], kings: &[Square; 2]) {
         self.top += 1;
         if self.top == self.stack.len() {
             self.stack.push(Entry::new());
         }
         let e = &mut self.stack[self.top];
-        e.pos = pos;
+        e.pos.set(pieces, piece_on, kings);
         e.computed = false;
     }
 
@@ -606,37 +665,6 @@ impl NnueState {
         } else {
             self.top -= 1;
         }
-    }
-
-    /// Brings the cached piece accumulator for this king square to `pos`.
-    fn cached(&mut self, side: usize, king: Square, pos: &Position) -> &Accumulator {
-        let net = network();
-        if self.cache.is_empty() {
-            let empty = CacheEntry { acc: Accumulator::ZERO, pieces: [[0; 2]; 6], valid: false };
-            self.cache = vec![empty; 128];
-        }
-        let c = &mut self.cache[side * 64 + king as usize];
-        if !c.valid {
-            c.acc.values = net.biases;
-            c.valid = true;
-        }
-        let [sub, add] = &mut self.scratch.pieces;
-        (sub.len, add.len) = (0, 0);
-        for piece in 0..12u8 {
-            let (pt, color) = ((piece % 6) as usize, (piece / 6) as usize);
-            let (old, new) = (c.pieces[pt][color], pos.pieces[pt][color]);
-            for sq in Bits(old & !new) {
-                sub.push(piece_index(side, king, sq, piece) as u16);
-            }
-            for sq in Bits(new & !old) {
-                add.push(piece_index(side, king, sq, piece) as u16);
-            }
-        }
-        c.pieces = pos.pieces;
-        let acc: *mut Accumulator = &mut c.acc;
-        // SAFETY: source and target may be the same accumulator.
-        unsafe { update(acc, acc, [sub.as_slice(), add.as_slice()], [&[], &[]]) };
-        &c.acc
     }
 
     /// Computes the accumulators of the current position, and those of the moves
@@ -652,99 +680,143 @@ impl NnueState {
     /// Computes entry `top` from entry `base`, or from scratch.
     fn compute_from(&mut self, base: Option<usize>, top: usize) {
         let net = network();
-        let pos = self.stack[top].pos.clone();
-        for l in &mut self.scratch.threats {
-            l.len = 0;
-        }
+        let NnueState { stack, cache, scratch, .. } = self;
+        let Scratch { threats, all_threats, relations, pieces, cached } = &mut **scratch;
+        let (older, rest) = stack.split_at_mut(top);
+        let Entry { acc, pos, computed } = &mut rest[0];
+        let pos = &*pos;
+        let base = base.map(|i| &older[i]);
 
+        // A side can go on from `base` unless its king changed wings since.
+        let orient = [0, 1].map(|side| orientation(side, pos.kings[side]));
+        let from = [0, 1].map(|side| base.filter(|b| orientation(side, b.pos.kings[side]) == orient[side]));
         let mut changed = 0;
-        if let Some(base) = base {
-            let old = &self.stack[base].pos;
+        if let Some(old) = base.map(|b| &b.pos) {
             for pt in 0..6 {
                 for color in 0..2 {
                     changed |= old.pieces[pt][color] ^ pos.pieces[pt][color];
                 }
             }
-            if changed != 0 {
-                changed_threats(old, &pos, changed, &mut self.scratch.threats);
-            }
-        }
-
-        self.scratch.all_threats.len = 0;
-        for side in 0..2 {
-            let king = pos.kings[side];
-            let orient = orientation(side, king);
-            for l in &mut self.scratch.relations {
+            for l in threats.iter_mut() {
                 l.len = 0;
             }
-            let usable = base.filter(|&b| orientation(side, self.stack[b].pos.kings[side]) == orient);
-            let Some(base) = usable else {
-                // The king changed wings, or there is nothing to start from.
-                self.stack[top].acc[side] = *self.cached(side, king, &pos);
-                let Scratch { all_threats, relations: [_, add], .. } = &mut *self.scratch;
-                if all_threats.len == 0 {
-                    list_threats(&pos, all_threats);
+            changed_threats(old, pos, changed, threats);
+        }
+
+        // First list all changes, so that the weights can be on their way.
+        for side in 0..2 {
+            let (orient, relations) = (orient[side], &mut relations[side]);
+            for l in relations.iter_mut() {
+                l.len = 0;
+            }
+            let Some(Entry { pos: old, .. }) = from[side] else {
+                if side == 0 || from[0].is_some() {
+                    all_threats.len = 0;
+                    list_threats(pos, all_threats);
                 }
-                push_threat_indices(net, side, orient, all_threats.as_slice(), add);
-                push_pairs(side, orient, &pos.pieces[PAWN], pos.both(PAWN), add);
-                let acc: *mut Accumulator = &mut self.stack[top].acc[side];
-                // SAFETY: source and target may be the same accumulator.
-                unsafe { update(acc, acc, [&[], &[]], [&[], add.as_slice()]) };
+                push_threat_indices(net, side, orient, all_threats.as_slice(), &mut relations[1]);
+                push_pairs(side, orient, &pos.pieces[PAWN], pos.both(PAWN), &mut relations[1]);
                 continue;
             };
-
-            let old_king = self.stack[base].pos.kings[side];
-            let mut src: *const Accumulator = &self.stack[base].acc[side];
-            if old_king != king {
-                // Exchange the piece part, whose inputs all depend on the king.
-                let old_pos = self.stack[base].pos.clone();
-                let mut acc = self.stack[base].acc[side];
-                let old = self.cached(side, old_king, &old_pos);
-                combine(&mut acc, old, i16::wrapping_sub, i32::wrapping_sub);
-                let new = self.cached(side, king, &pos);
-                combine(&mut acc, new, i16::wrapping_add, i32::wrapping_add);
-                self.stack[top].acc[side] = acc;
-                src = &self.stack[top].acc[side];
-            }
-
-            let old = &self.stack[base].pos;
-            let Scratch { threats, relations, pieces, .. } = &mut *self.scratch;
-            for (i, p) in [old, &pos].into_iter().enumerate() {
-                pieces[i].len = 0;
-                if old_king == king {
+            let king = pos.kings[side];
+            for (i, (p, other)) in [(old, pos), (pos, old)].into_iter().enumerate() {
+                pieces[side][i].len = 0;
+                if old.kings[side] == king {
                     for sq in Bits(changed & p.occupied()) {
-                        pieces[i].push(piece_index(side, king, sq, p.piece_on[sq as usize]) as u16);
+                        pieces[side][i].push(piece_index(side, king, sq, p.piece_on[sq as usize]) as u16);
                     }
                 }
                 push_threat_indices(net, side, orient, threats[i].as_slice(), &mut relations[i]);
-                let other = if i == 0 { &pos } else { old };
                 let pawns = &p.pieces[PAWN];
                 let moved = pawns[0] & !other.pieces[PAWN][0] | pawns[1] & !other.pieces[PAWN][1];
                 push_pairs(side, orient, pawns, moved, &mut relations[i]);
             }
-            let dst: *mut Accumulator = &mut self.stack[top].acc[side];
-            // SAFETY: `src` is `dst` or belongs to another entry of the stack.
-            unsafe {
-                update(
-                    src,
-                    dst,
-                    [pieces[0].as_slice(), pieces[1].as_slice()],
-                    [relations[0].as_slice(), relations[1].as_slice()],
-                )
-            };
         }
-        self.stack[top].computed = true;
+
+        for side in 0..2 {
+            let king = pos.kings[side];
+            let acc = &mut acc[side];
+            let relations = [relations[side][0].as_slice(), relations[side][1].as_slice()];
+            match from[side] {
+                Some(old) if old.pos.kings[side] == king => {
+                    let pieces = [pieces[side][0].as_slice(), pieces[side][1].as_slice()];
+                    // SAFETY: valid and distinct.
+                    unsafe { update(&old.acc[side], acc, pieces, relations) };
+                }
+                old => {
+                    // All piece inputs depend on the king's square: exchange that part.
+                    *acc = *bring_up(cache, cached, side, king, pos);
+                    if let Some(old) = old {
+                        combine(acc, &old.acc[side], i16::wrapping_add, i32::wrapping_add);
+                        let gone = bring_up(cache, cached, side, old.pos.kings[side], &old.pos);
+                        combine(acc, gone, i16::wrapping_sub, i32::wrapping_sub);
+                    }
+                    let acc: *mut Accumulator = acc;
+                    // SAFETY: source and target may be the same accumulator.
+                    unsafe { update(acc, acc, [&[], &[]], relations) };
+                }
+            }
+        }
+        *computed = true;
     }
 }
 
-#[inline(always)]
-fn push_threat_indices(net: &Network, side: usize, orient: u8, threats: &[Threat], out: &mut List<u16, 2048>) {
-    for t in threats {
-        let i = net.threats.index(side, orient, t);
-        if i < THREAT_INPUTS {
-            out.push(i as u16);
+/// Updates the cached piece accumulator for this king square to `pos`.
+fn bring_up<'a>(
+    cache: &'a mut Vec<CacheEntry>,
+    [sub, add]: &mut Changes<64>,
+    side: usize,
+    king: Square,
+    pos: &Position,
+) -> &'a Accumulator {
+    if cache.is_empty() {
+        let empty = CacheEntry { acc: Accumulator::ZERO, pieces: [[0; 2]; 6], valid: false };
+        *cache = vec![empty; 128];
+    }
+    let c = &mut cache[side * 64 + king as usize];
+    if !c.valid {
+        c.acc.values = network().biases;
+        c.valid = true;
+    }
+    (sub.len, add.len) = (0, 0);
+    for piece in 0..12u8 {
+        let (pt, color) = ((piece % 6) as usize, (piece / 6) as usize);
+        let (old, new) = (c.pieces[pt][color], pos.pieces[pt][color]);
+        for sq in Bits(old & !new) {
+            sub.push(piece_index(side, king, sq, piece) as u16);
+        }
+        for sq in Bits(new & !old) {
+            add.push(piece_index(side, king, sq, piece) as u16);
         }
     }
+    c.pieces = pos.pieces;
+    let acc: *mut Accumulator = &mut c.acc;
+    // SAFETY: source and target may be the same accumulator.
+    unsafe { update(acc, acc, [sub.as_slice(), add.as_slice()], [&[], &[]]) };
+    &c.acc
+}
+
+#[inline(always)]
+fn push_threat_indices(net: &Network, side: usize, orient: u8, threats: &[Threat], out: &mut List<u16, 1024>) {
+    for t in threats {
+        let i = net.threats.index(side, orient, t);
+        let counts = i < THREAT_INPUTS;
+        prefetch(&net.relation_weights[if counts { i } else { 0 }]);
+        out.push_if(counts, i as u16);
+    }
+}
+
+/// Fetches the start of a weight row; the CPU then follows along by itself.
+#[inline(always)]
+fn prefetch(row: &[u8; WIDTH]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().cast());
+        _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().add(64).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = row;
 }
 
 fn combine(acc: &mut Accumulator, other: &Accumulator, f: fn(i16, i16) -> i16, g: fn(i32, i32) -> i32) {
@@ -788,7 +860,9 @@ unsafe fn update_scalar(src: *const Accumulator, dst: *mut Accumulator, pieces: 
     for (list, sign) in relations.into_iter().zip([-1i32, 1]) {
         for &i in list {
             let (row, psqt) = (&net.relation_weights[i as usize], &net.relation_psqt[i as usize]);
-            for (a, &w) in acc.values.iter_mut().zip(row) {
+            for (c, a) in acc.values.iter_mut().enumerate() {
+                let at = relation_byte(c);
+                let w = if at % 2 == 0 { row[at] ^ EVEN_FLIP } else { row[at] } as i8;
                 *a = a.wrapping_add(w as i16 * sign as i16);
             }
             for (a, &w) in acc.psqt.iter_mut().zip(psqt) {
@@ -801,36 +875,63 @@ unsafe fn update_scalar(src: *const Accumulator, dst: *mut Accumulator, pieces: 
 
 /// Works through the accumulator in strips that fit in the CPU's registers, so
 /// that each strip is loaded and stored only once.
+///
+/// Relation weights are bytes, and widening them one by one would keep a single
+/// execution port busy while others idle. Instead, `lo` sums whole 16-bit words
+/// and `hi` only their upper bytes; in the end `lo - 256 * hi` leaves the sum of
+/// the lower bytes. All of it is exact modulo 2^16.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn update_avx2(src: *const Accumulator, dst: *mut Accumulator, pieces: [&[u16]; 2], relations: [&[u16]; 2]) {
     use std::arch::x86_64::*;
-    const REGS: usize = 8;
+    /// Blocks of 32 columns per strip; each needs a `lo` and a `hi` register.
+    const BLOCKS: usize = 4;
     let net = network();
+    // Every even byte is stored 128 too high.
+    let surplus = _mm256_set1_epi16((relations[1].len() as i16 - relations[0].len() as i16).wrapping_mul(128));
     unsafe {
         let (from, to) = ((*src).values.as_ptr(), (*dst).values.as_mut_ptr());
-        for strip in (0..WIDTH).step_by(REGS * 16) {
-            let mut r = [_mm256_setzero_si256(); REGS];
-            for k in 0..REGS {
-                r[k] = _mm256_load_si256(from.add(strip + 16 * k).cast());
+        for strip in (0..WIDTH).step_by(BLOCKS * 32) {
+            let mut lo = [_mm256_setzero_si256(); BLOCKS];
+            let mut hi = lo;
+            for k in 0..BLOCKS {
+                lo[k] = _mm256_load_si256(from.add(strip + 32 * k).cast());
+                hi[k] = _mm256_load_si256(from.add(strip + 32 * k + 16).cast());
             }
-            macro_rules! apply {
-                ($list:expr, $op:ident, $table:ident, |$p:ident| $load:expr) => {
+            macro_rules! pieces {
+                ($list:expr, $op:ident) => {
                     for &i in $list {
-                        let row = net.$table.get_unchecked(i as usize).as_ptr().add(strip);
-                        for k in 0..REGS {
-                            let $p = row.add(16 * k);
-                            r[k] = $op(r[k], $load);
+                        let row = net.piece_weights.get_unchecked(i as usize).as_ptr().add(strip);
+                        for k in 0..BLOCKS {
+                            lo[k] = $op(lo[k], _mm256_load_si256(row.add(32 * k).cast()));
+                            hi[k] = $op(hi[k], _mm256_load_si256(row.add(32 * k + 16).cast()));
                         }
                     }
                 };
             }
-            apply!(pieces[0], _mm256_sub_epi16, piece_weights, |p| _mm256_load_si256(p.cast()));
-            apply!(pieces[1], _mm256_add_epi16, piece_weights, |p| _mm256_load_si256(p.cast()));
-            apply!(relations[0], _mm256_sub_epi16, relation_weights, |p| _mm256_cvtepi8_epi16(_mm_load_si128(p.cast())));
-            apply!(relations[1], _mm256_add_epi16, relation_weights, |p| _mm256_cvtepi8_epi16(_mm_load_si128(p.cast())));
-            for k in 0..REGS {
-                _mm256_store_si256(to.add(strip + 16 * k).cast(), r[k]);
+            macro_rules! relations {
+                ($list:expr, $op:ident) => {
+                    for &i in $list {
+                        let row = net.relation_weights.get_unchecked(i as usize).as_ptr().add(strip);
+                        for k in 0..BLOCKS {
+                            let w = _mm256_load_si256(row.add(32 * k).cast());
+                            lo[k] = $op(lo[k], w);
+                            hi[k] = $op(hi[k], _mm256_srai_epi16::<8>(w));
+                        }
+                    }
+                };
+            }
+            pieces!(pieces[0], _mm256_sub_epi16);
+            pieces!(pieces[1], _mm256_add_epi16);
+            for k in 0..BLOCKS {
+                lo[k] = _mm256_add_epi16(lo[k], _mm256_slli_epi16::<8>(hi[k]));
+            }
+            relations!(relations[0], _mm256_sub_epi16);
+            relations!(relations[1], _mm256_add_epi16);
+            for k in 0..BLOCKS {
+                let even = _mm256_sub_epi16(_mm256_sub_epi16(lo[k], _mm256_slli_epi16::<8>(hi[k])), surplus);
+                _mm256_store_si256(to.add(strip + 32 * k).cast(), even);
+                _mm256_store_si256(to.add(strip + 32 * k + 16).cast(), hi[k]);
             }
         }
         let mut sum = _mm256_load_si256((*src).psqt.as_ptr().cast());
@@ -859,7 +960,7 @@ pub fn evaluate(board: &mut Board) -> i32 {
     let state = &mut board.nnue;
     if !state.stack[state.top].computed {
         if state.top == 0 {
-            board.nnue.stack[0].pos = Position::of(board);
+            board.nnue.stack[0].pos.set(&board.pieces, &board.piece_on, &board.king_sq);
         }
         board.nnue.compute();
     }
@@ -934,6 +1035,24 @@ unsafe fn propagate_vnni(net: &Layers, us: &Accumulator, them: &Accumulator) -> 
     unsafe { propagate_simd::<true>(net, us, them) }
 }
 
+/// For each byte the positions of its set bits, one per byte from the lowest up.
+static SET_BITS: [u64; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (mut bit, mut n) = (0, 0);
+        while bit < 8 {
+            if i >> bit & 1 != 0 {
+                t[i] |= bit << (8 * n);
+                n += 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
 /// Shared inference body; inlined into the two wrappers above so that it is
 /// compiled with their instruction sets.
 #[cfg(target_arch = "x86_64")]
@@ -945,8 +1064,10 @@ unsafe fn propagate_simd<const VNNI: bool>(net: &Layers, us: &Accumulator, them:
     let zero = _mm256_setzero_si256();
     let ones = _mm256_set1_epi16(1);
     let mut input = std::mem::MaybeUninit::<Aligned<[u8; WIDTH]>>::uninit();
-    // Bit g is set if the four inputs starting at 4 * g are not all zero.
-    let mut nonzero = [0u64; WIDTH / 256];
+    // The groups of four inputs that are not all zero.
+    let mut active = std::mem::MaybeUninit::<[u8; WIDTH / 4 + 8]>::uninit();
+    let active = active.as_mut_ptr().cast::<u8>();
+    let mut count = 0;
 
     unsafe {
         let inp = input.as_mut_ptr().cast::<u8>();
@@ -966,7 +1087,11 @@ unsafe fn propagate_simd<const VNNI: bool>(net: &Layers, us: &Accumulator, them:
                 let at = side * HALF + i;
                 _mm256_store_si256(inp.add(at).cast(), v);
                 let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero)));
-                nonzero[at / 256] |= (!zeros as u64 & 0xFF) << (at / 4 % 64);
+                // Writes eight group numbers, of which the first `ones` count.
+                let bits = !zeros as usize & 0xFF;
+                let groups = SET_BITS[bits] + (at / 4) as u64 * 0x0101_0101_0101_0101;
+                active.add(count).cast::<u64>().write_unaligned(groups.to_le());
+                count += bits.count_ones() as usize;
             }
         }
 
@@ -1010,17 +1135,14 @@ unsafe fn propagate_simd<const VNNI: bool>(net: &Layers, us: &Accumulator, them:
         // Two independent sums, so an addition need not wait for the last.
         let mut sum = biases!(net.l1_biases);
         let mut other = [zero; 4];
-        for (part, mut nz) in nonzero.into_iter().enumerate() {
-            if nz.count_ones() & 1 != 0 {
-                add!(sum, inp, net.l1_weights, 64 * part + nz.trailing_zeros() as usize);
-                nz &= nz - 1;
-            }
-            while nz != 0 {
-                add!(sum, inp, net.l1_weights, 64 * part + nz.trailing_zeros() as usize);
-                nz &= nz - 1;
-                add!(other, inp, net.l1_weights, 64 * part + nz.trailing_zeros() as usize);
-                nz &= nz - 1;
-            }
+        let mut i = 0;
+        while i + 1 < count {
+            add!(sum, inp, net.l1_weights, *active.add(i) as usize);
+            add!(other, inp, net.l1_weights, *active.add(i + 1) as usize);
+            i += 2;
+        }
+        if i < count {
+            add!(sum, inp, net.l1_weights, *active.add(i) as usize);
         }
         for k in 0..4 {
             sum[k] = _mm256_add_epi32(sum[k], other[k]);
