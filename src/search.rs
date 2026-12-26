@@ -2,7 +2,7 @@
 //!
 //! Scores and margins use the network's internal units (a pawn is about 200);
 //! they are converted to centipawns only when printed.
-use crate::board::Board;
+use crate::board::{Board, Castling};
 use crate::eval;
 use crate::history::{piece_to, victim, Histories, PieceTo, NO_MOVE};
 use crate::movegen;
@@ -85,11 +85,44 @@ pub struct RootMove {
     pub nodes: u64,
 }
 
+/// What a search is asked for, besides its limits.
+#[derive(Clone)]
+pub struct Wants {
+    /// Best lines to find, and how many of them to show.
+    pub lines: usize,
+    pub shown: usize,
+    /// Root moves to consider; empty for all.
+    pub only: Vec<Move>,
+    /// Stop once a mate in this many moves is found; zero if not looking for one.
+    pub mate: i32,
+    /// From 0 to `FULL_SKILL`.
+    pub skill: i32,
+    pub show_wdl: bool,
+}
+
+pub const FULL_SKILL: i32 = 20;
+
+impl Default for Wants {
+    fn default() -> Self {
+        Wants { lines: 1, shown: 1, only: Vec::new(), mate: 0, skill: FULL_SKILL, show_wdl: false }
+    }
+}
+
+/// A line other than the best one.
+#[derive(Clone, Default)]
+pub struct Line {
+    pub score: i32,
+    pub depth: i32,
+    pub pv: Vec<Move>,
+}
+
 #[derive(Clone, Default)]
 pub struct SearchResult {
     pub score: i32,
     pub depth: i32,
     pub pv: Vec<Move>,
+    /// The next best lines, if more than one was asked for.
+    pub others: Vec<Line>,
     /// Changed after the last completed iteration, so not yet reported.
     pub unreported: bool,
 }
@@ -130,6 +163,12 @@ pub struct SearchThread {
     tb: Option<SyzygyTB>,
     pub tm: TimeManager,
     pub silent: bool,
+    pub wants: Wants,
+    /// Root moves whose lines are already known in this iteration.
+    done: Vec<Move>,
+    /// Of the position being searched; for output only.
+    castling: Castling,
+    material: i32,
 }
 
 #[inline(always)]
@@ -180,6 +219,29 @@ pub fn format_score(s: i32) -> String {
     }
 }
 
+/// Material on the board in pawns.
+pub fn material(b: &Board) -> i32 {
+    b.pieces.iter().zip([1, 3, 3, 5, 9, 0]).map(|(p, v)| v * (p[0] | p[1]).count_ones() as i32).sum()
+}
+
+/// Chances of a win, draw and loss out of 1000. Fitted to the engine's own games.
+pub fn wdl(score: i32, material: i32) -> [i32; 3] {
+    if is_decisive(score) {
+        return if score > 0 { [1000, 0, 0] } else { [0, 0, 1000] };
+    }
+    let m = material.clamp(10, 78) as f64 / 58.0;
+    let half = WDL_HALF[0] + m * (WDL_HALF[1] + m * WDL_HALF[2]);
+    let slope = WDL_SLOPE[0] + m * (WDL_SLOPE[1] + m * WDL_SLOPE[2]);
+    let win = |s: i32| (1000.0 / (1.0 + ((half - s as f64) / slope).exp())).round() as i32;
+    let (w, l) = (win(score), win(-score));
+    [w, 1000 - w - l, l]
+}
+
+/// The score that wins half of the games, and how gradual the change is around
+/// it, as polynomials of the material.
+const WDL_HALF: [f64; 3] = [348.0, -165.0, 64.5];
+const WDL_SLOPE: [f64; 3] = [77.5, -4.0, 43.0];
+
 pub fn legal_moves(b: &mut Board) -> Vec<Move> {
     let mut list = MoveList::new();
     b.generate_pseudo_legal_moves(&mut list);
@@ -221,6 +283,10 @@ impl SearchThread {
             tb: None,
             tm: TimeManager::unlimited(),
             silent: false,
+            wants: Wants::default(),
+            done: Vec::new(),
+            castling: Board::default().castling,
+            material: 0,
         }
     }
 
@@ -259,7 +325,15 @@ impl SearchThread {
         self.hist.new_search();
         self.tb = syzygy::get_global_syzygy();
         board.nnue.reset();
+        self.castling = board.castling;
+        self.material = material(board);
+        self.done.clear();
         self.root_moves = legal_moves(board).into_iter().map(|mv| RootMove { mv, nodes: 0 }).collect();
+        let only = &self.wants.only;
+        if self.root_moves.iter().any(|r| only.contains(&r.mv)) {
+            self.root_moves.retain(|r| only.contains(&r.mv));
+        }
+        let lines = self.wants.lines.clamp(1, self.root_moves.len().max(1));
 
         let mut best = SearchResult::default();
         if self.root_moves.is_empty() {
@@ -271,53 +345,22 @@ impl SearchThread {
         let mut stability = 0;
         let mut voted = false;
         let mut avg_score = 0;
+        // Nodes spent on the best line rather than on the others.
+        let mut main_nodes = 0;
         for depth in 1..=max_depth.clamp(1, MAX_PLY as i32 - 1) {
             self.root_depth = depth;
             self.sel_depth = 0;
             let prev_score = best.score;
             self.best_changes /= 2.0;
 
-            let mut delta = p::asp_delta() + avg_score * avg_score / 16000;
-            let (mut alpha, mut beta) = (-INF, INF);
-            if depth >= 4 && !is_decisive(prev_score) {
-                alpha = (prev_score - delta).max(-INF);
-                beta = (prev_score + delta).min(INF);
-            }
             let lean = p::optimism() * avg_score / (avg_score.abs() + 250);
             let us = board.side_to_move as usize;
             self.optimism[us] = lean;
             self.optimism[1 - us] = -lean;
-            let mut fail_highs = 0;
-            let score = loop {
-                let d = (depth - fail_highs).max(1);
-                self.root_best = if depth > 1 { best.pv[0] } else { 0 };
-                self.root_score = NONE;
-                self.root_delta = beta - alpha;
-                let s = self.search::<true>(board, alpha, beta, d, 0, false);
-                if self.stopped {
-                    break s;
-                }
-                // Kept in case time runs out during the re-search.
-                best.score = s;
-                best.unreported = true;
-                if s <= alpha {
-                    beta = (alpha + beta) / 2;
-                    alpha = (s - delta).max(-INF);
-                    fail_highs = 0;
-                } else if s >= beta {
-                    beta = (s + delta).min(INF);
-                    fail_highs = (fail_highs + 1).min(3);
-                    if self.pv_len[0] > 0 {
-                        best.pv = self.pv[0][..self.pv_len[0]].to_vec();
-                    }
-                } else {
-                    break s;
-                }
-                delta += delta / 2;
-                if delta > 1500 {
-                    (alpha, beta) = (-INF, INF);
-                }
-            };
+            let old = Line { score: prev_score, depth: depth - 1, pv: best.pv.clone() };
+            let before = self.nodes;
+            let score = self.search_window(board, depth, avg_score, &mut best);
+            main_nodes += self.nodes - before;
 
             if self.stopped {
                 // Root moves finished before the clock ran out still count: the
@@ -330,9 +373,13 @@ impl SearchThread {
                         best.pv = self.pv[0][..self.pv_len[0]].to_vec();
                     }
                 }
+                if lines > 1 && best.pv[0] != old.pv[0] {
+                    best.others.retain(|l| l.pv[0] != best.pv[0]);
+                    best.others.insert(0, old);
+                }
                 break;
             }
-            let old_move = best.pv[0];
+            let old_move = old.pv[0];
             if self.pv_len[0] > 0 {
                 best.pv = self.pv[0][..self.pv_len[0]].to_vec();
             }
@@ -340,7 +387,13 @@ impl SearchThread {
             best.depth = depth;
             best.unreported = false;
             avg_score = if depth == 1 { score } else { (avg_score + score) / 2 }.clamp(-600, 600);
+            if lines > 1 {
+                self.search_others(board, depth, lines, old, &mut best);
+            }
             stability = if best.pv[0] == old_move { stability + 1 } else { 0 };
+            if self.stopped {
+                break;
+            }
 
             if self.id == 0 {
                 self.shared.nodes.fetch_add(self.nodes - self.flushed, Relaxed);
@@ -349,11 +402,15 @@ impl SearchThread {
                     self.report(&best);
                 }
             }
+            if self.wants.mate > 0 && best.score.abs() >= MATE - 2 * self.wants.mate {
+                self.shared.stop.store(true, Relaxed);
+                break;
+            }
             // Every thread judges the time from its own search; the majority decides.
             let spent = self.root_moves.iter().find(|r| r.mv == best.pv[0]).map_or(0, |r| r.nodes);
-            let effort = spent as f64 / self.nodes.max(1) as f64;
-            let drop = if depth > 5 { prev_score - score } else { 0 };
-            let trend = if self.last_score == NONE { 0 } else { self.last_score - score };
+            let effort = spent as f64 / main_nodes.max(1) as f64;
+            let drop = if depth > 5 { prev_score - best.score } else { 0 };
+            let trend = if self.last_score == NONE { 0 } else { self.last_score - best.score };
             let settled = Settled { stability, effort, drop, trend, changes: self.best_changes };
             let enough = self.tm.should_stop(depth, &settled, self.root_moves.len());
             if enough != voted {
@@ -374,22 +431,111 @@ impl SearchThread {
         best
     }
 
+    /// Searches the root with a window around the last score, widened until the
+    /// new one fits. `best` always holds the latest usable line.
+    fn search_window(&mut self, board: &mut Board, depth: i32, avg: i32, best: &mut SearchResult) -> i32 {
+        let prev_score = best.score;
+        let mut delta = p::asp_delta() + avg * avg / 16000;
+        let (mut alpha, mut beta) = (-INF, INF);
+        if depth >= 4 && !is_decisive(prev_score) {
+            alpha = (prev_score - delta).max(-INF);
+            beta = (prev_score + delta).min(INF);
+        }
+        let mut fail_highs = 0;
+        loop {
+            let d = (depth - fail_highs).max(1);
+            self.root_best = if depth > 1 { best.pv[0] } else { 0 };
+            self.root_score = NONE;
+            self.root_delta = beta - alpha;
+            let s = self.search::<true>(board, alpha, beta, d, 0, false);
+            if self.stopped {
+                break s;
+            }
+            // Kept in case time runs out during the re-search.
+            best.score = s;
+            best.unreported = true;
+            if s <= alpha {
+                beta = (alpha + beta) / 2;
+                alpha = (s - delta).max(-INF);
+                fail_highs = 0;
+            } else if s >= beta {
+                beta = (s + delta).min(INF);
+                fail_highs = (fail_highs + 1).min(3);
+                if self.pv_len[0] > 0 {
+                    best.pv = self.pv[0][..self.pv_len[0]].to_vec();
+                }
+            } else {
+                break s;
+            }
+            delta += delta / 2;
+            if delta > 1500 {
+                (alpha, beta) = (-INF, INF);
+            }
+        }
+    }
+
+    /// Finds the lines after the best one by leaving out the moves already
+    /// covered. Afterwards `best` is the best of them all.
+    fn search_others(&mut self, board: &mut Board, depth: i32, lines: usize, old_best: Line, best: &mut SearchResult) {
+        let mut old = std::mem::take(&mut best.others);
+        old.insert(0, old_best);
+        let mut found = vec![Line { score: best.score, depth, pv: best.pv.clone() }];
+        let changes = self.best_changes;
+        while found.len() < lines && !self.stopped {
+            self.done.push(found.last().unwrap().pv[0]);
+            let start = old.iter().find(|l| !self.done.contains(&l.pv[0]));
+            let start = start.cloned().unwrap_or_else(|| {
+                let free = self.root_moves.iter().find(|r| !self.done.contains(&r.mv));
+                Line { pv: vec![free.unwrap().mv], ..Line::default() }
+            });
+            let mut r = SearchResult { score: start.score, pv: start.pv, ..SearchResult::default() };
+            let score = self.search_window(board, depth, start.score.clamp(-600, 600), &mut r);
+            if !self.stopped {
+                let pv = if self.pv_len[0] > 0 { self.pv[0][..self.pv_len[0]].to_vec() } else { r.pv };
+                found.push(Line { score, depth, pv });
+            }
+        }
+        self.done.clear();
+        self.best_changes = changes;
+        found.sort_by_key(|l| std::cmp::Reverse(l.score));
+        // Out of time: the last iteration fills in for what is missing.
+        for l in old {
+            if found.len() < lines && l.depth > 0 && found.iter().all(|f| f.pv[0] != l.pv[0]) {
+                found.push(l);
+            }
+        }
+        let first = found.remove(0);
+        found.sort_by_key(|l| std::cmp::Reverse(l.score));
+        (best.score, best.pv, best.others) = (first.score, first.pv, found);
+        best.unreported = self.stopped;
+    }
+
     pub fn report(&self, r: &SearchResult) {
         let ms = self.tm.elapsed_ms().max(1);
         let nodes = self.shared.nodes.load(Relaxed);
-        let pv: Vec<String> = r.pv.iter().map(|&m| moves::format(m)).collect();
-        println!(
-            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} tbhits {} time {} pv {}",
-            r.depth,
-            self.sel_depth,
-            format_score(r.score),
-            nodes,
-            nodes * 1000 / ms,
-            self.shared.tt.hashfull(),
-            self.tb_hits,
-            ms,
-            pv.join(" ")
-        );
+        let best = Line { score: r.score, depth: r.depth, pv: r.pv.clone() };
+        for (i, l) in std::iter::once(&best).chain(&r.others).take(self.wants.shown).enumerate() {
+            let pv: Vec<String> = l.pv.iter().map(|&m| self.castling.format(m)).collect();
+            let wdl = if self.wants.show_wdl {
+                let [w, d, l] = wdl(l.score, self.material);
+                format!(" wdl {w} {d} {l}")
+            } else {
+                String::new()
+            };
+            println!(
+                "info depth {} seldepth {} multipv {} score {}{wdl} nodes {} nps {} hashfull {} tbhits {} time {} pv {}",
+                l.depth,
+                self.sel_depth,
+                i + 1,
+                format_score(l.score),
+                nodes,
+                nodes * 1000 / ms,
+                self.shared.tt.hashfull(),
+                self.tb_hits,
+                ms,
+                pv.join(" ")
+            );
+        }
     }
 
     #[inline(always)]
@@ -428,6 +574,11 @@ impl SearchThread {
             let before = if i > OFFSET + 1 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
             self.hist.update_cont(&before, last.piece_to, -stat_bonus(depth) * p::refuted_mul() / 1024);
         }
+    }
+
+    /// Whether root move `m` belongs to the line now being looked for.
+    fn wanted(&self, m: Move) -> bool {
+        !self.done.contains(&m) && (self.wants.only.is_empty() || self.root_moves.iter().any(|r| r.mv == m))
     }
 
     fn trust_tt(&mut self, bonus: i32) {
@@ -678,7 +829,10 @@ impl SearchThread {
         }
 
         // Whole-node pruning.
-        if !PV && !in_check && excluded == 0 {
+        // A sacrifice that mates looks bad until the end, so none of this helps when
+        // looking for one.
+        let mating = self.wants.mate > 0;
+        if !PV && !in_check && excluded == 0 && !mating {
             // Razoring: hopeless even with a quiet move; let captures decide.
             if depth <= 4 && eval + p::razor_base() + p::razor_mul() * depth * depth < alpha {
                 let s = self.qsearch::<false>(b, alpha, alpha + 1, ply);
@@ -819,7 +973,7 @@ impl SearchThread {
         let has_pieces = b.has_non_pawn_material(us);
 
         while let Some(m) = picker.next(b, &self.hist) {
-            if m == excluded {
+            if m == excluded || root && !self.wanted(m) {
                 continue;
             }
             let noisy = moves::is_noisy(m);
@@ -836,7 +990,7 @@ impl SearchThread {
             let mut r = LMR[depth.min(63) as usize][(count + 1).min(63)];
 
             // Per-move pruning, once a non-losing line exists.
-            if !root && has_pieces && !is_loss(best) {
+            if !root && has_pieces && !is_loss(best) && !mating {
                 let lmr_depth = (depth - 1 - (r - history * 16 / p::prune_hist()) / 1024).max(0);
                 if !noisy {
                     if count as i32 >= (4 + depth * depth) / (2 - improving as i32) {
@@ -1091,7 +1245,8 @@ impl SearchThread {
             best = best.min(max_score);
         }
 
-        if excluded == 0 {
+        // Without all its moves, the root says nothing about the position.
+        if excluded == 0 && !(root && !self.done.is_empty()) {
             let bound = if best >= beta {
                 Bound::Lower
             } else if PV && best > alpha_orig && best_move != 0 {
@@ -1295,5 +1450,25 @@ impl Tried {
     }
     fn as_slice(&self) -> &[Move] {
         &self.moves[..self.len]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chances_add_up() {
+        for m in 0..=100 {
+            let mut last = 0;
+            for s in -3000..=3000 {
+                let [w, d, l] = wdl(s, m);
+                assert!(w + d + l == 1000 && w >= last && d >= 0 && l >= 0);
+                assert_eq!([l, d, w], wdl(-s, m));
+                last = w;
+            }
+        }
+        assert_eq!(wdl(MATE - 3, 40), [1000, 0, 0]);
+        assert_eq!(wdl(-MATE + 3, 40), [0, 0, 1000]);
     }
 }

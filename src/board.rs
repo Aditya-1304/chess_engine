@@ -60,79 +60,8 @@ pub struct Board {
   pub nnue: nnue::NnueState,
   pub king_sq: [Square; 2],
   pub piece_on: [u8; 64],
+  pub castling: Castling,
 }
-
-const WK_CASTLE: u8 = 0b0001;
-const WQ_CASTLE: u8 = 0b0010;
-const BK_CASTLE: u8 = 0b0100;
-const BQ_CASTLE: u8 = 0b1000;
-
-static CASTLE_MASK: [u8; 64] = [
-  !WQ_CASTLE,
-  0xFF,
-  0xFF,
-  0xFF,
-  !(WK_CASTLE | WQ_CASTLE),
-  0xFF,
-  0xFF,
-  !WK_CASTLE,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  0xFF,
-  !BQ_CASTLE,
-  0xFF,
-  0xFF,
-  0xFF,
-  !(BK_CASTLE | BQ_CASTLE),
-  0xFF,
-  0xFF,
-  !BK_CASTLE,
-];
 
 const EMPTY_PIECE: u8 = 0xFF;
 
@@ -147,9 +76,65 @@ fn decode_piece_type(encoded: u8) -> PieceType {
     PieceType::from(pt as usize)
 }
 
+/// How each side castles; fixed for the whole game. Indexed like the bits of
+/// `castling_rights`: white king side, white queen side, then black.
+#[derive(Clone, Copy)]
+pub struct Castling {
+    /// Where the rook starts.
+    pub rook: [Square; 4],
+    /// Squares that must be empty, and that must not be attacked.
+    pub empty: [Bitboard; 4],
+    pub safe: [Bitboard; 4],
+    /// Rights that end when a piece leaves or enters a square.
+    lost: [u8; 64],
+    /// Write castling as the king taking its own rook.
+    pub chess960: bool,
+}
+
+impl Castling {
+    fn new(kings: [Square; 2], rook: [Square; 4], chess960: bool) -> Self {
+        let span = |a: Square, b: Square| (a.min(b)..=a.max(b)).fold(0u64, |s, sq| s | 1 << sq);
+        let mut c = Castling { rook, empty: [0; 4], safe: [0; 4], lost: [0; 64], chess960 };
+        for i in 0..4 {
+            let (king, base) = (kings[i / 2], 56 * (i / 2) as Square);
+            let (king_to, rook_to) = if i % 2 == 0 { (base + 6, base + 5) } else { (base + 2, base + 3) };
+            c.safe[i] = span(king, king_to);
+            c.empty[i] = (c.safe[i] | span(rook[i], rook_to)) & !(1 << king) & !(1 << rook[i]);
+        }
+        c
+    }
+
+    /// From and to squares of the rook in castling move `m`.
+    #[inline(always)]
+    pub fn rook_move(&self, m: Move) -> (Square, Square) {
+        let base = moves::to_sq(m) & 56;
+        let queen_side = moves::flag(m) == moves::QUEEN_CASTLE_FLAG;
+        let rook = self.rook[2 * (base != 0) as usize + queen_side as usize];
+        (rook, base + if queen_side { 3 } else { 5 })
+    }
+
+    /// `m` as text for the user interface.
+    pub fn format(&self, m: Move) -> String {
+        if self.chess960 && moves::is_castle(m) {
+            return moves::format_square(moves::from_sq(m)) + &moves::format_square(self.rook_move(m).0);
+        }
+        moves::format(m)
+    }
+}
+
 impl Board {
 
     pub fn from_fen(fen: &str) -> Result<Board, &'static str> {
+        Self::parse_fen(fen, false)
+    }
+
+    /// Accepts any castling set-up, given as `KQkq` (the outermost rook) or as
+    /// the files of the rooks. Moves are then written the Chess960 way.
+    pub fn from_fen_960(fen: &str) -> Result<Board, &'static str> {
+        Self::parse_fen(fen, true)
+    }
+
+    fn parse_fen(fen: &str, chess960: bool) -> Result<Board, &'static str> {
         let mut board = Board::default();
         let parts: Vec<&str> = fen.split_whitespace().collect();
         if parts.len() < 4 {
@@ -195,17 +180,6 @@ impl Board {
             _ => return Err("Invalid side"),
         };
 
-        board.castling_rights = 0;
-        for ch in parts[2].chars() {
-            match ch {
-                'K' => board.castling_rights |= 0b0001,
-                'Q' => board.castling_rights |= 0b0010,
-                'k' => board.castling_rights |= 0b0100,
-                'q' => board.castling_rights |= 0b1000,
-                _ => {}
-            }
-        }
-
         board.en_passant = if parts[3] == "-" {
             None
         } else {
@@ -221,21 +195,13 @@ impl Board {
         if board.pieces[PieceType::King as usize].iter().any(|k| k.count_ones() != 1) {
             return Err("Invalid FEN: each side needs exactly one king");
         }
-        // Drop castling rights that the piece placement does not support.
-        for (right, c, k, r) in [(WK_CASTLE, 0, 4, 7), (WQ_CASTLE, 0, 4, 0), (BK_CASTLE, 1, 60, 63), (BQ_CASTLE, 1, 60, 56)] {
-            if board.pieces[PieceType::King as usize][c] & (1u64 << k) == 0
-                || board.pieces[PieceType::Rook as usize][c] & (1u64 << r) == 0
-            {
-                board.castling_rights &= !right;
-            }
-        }
-
         board.king_sq[Color::White as usize] = 
             board.pieces[PieceType::King as usize][Color::White as usize].trailing_zeros() as Square;
         board.king_sq[Color::Black as usize] = 
             board.pieces[PieceType::King as usize][Color::Black as usize].trailing_zeros() as Square;
 
-        
+        board.read_castling(parts[2], chess960);
+
         movegen::init();
         if board.was_illegal() {
             return Err("Invalid FEN: the side not to move is in check");
@@ -246,6 +212,41 @@ impl Board {
         board.keys = board.calculate_partial_keys();
 
         Ok(board)
+    }
+
+    /// Rights that the piece placement does not support are dropped.
+    fn read_castling(&mut self, field: &str, chess960: bool) {
+        let mut rooks = [0; 4];
+        for ch in field.chars() {
+            let c = if ch.is_ascii_uppercase() { Color::White } else { Color::Black };
+            let base = 56 * c as Square;
+            let king = self.king_sq[c as usize];
+            if king / 8 != base / 8 {
+                continue;
+            }
+            let is_rook = |sq: &Square| self.pieces[PieceType::Rook as usize][c as usize] >> *sq & 1 != 0;
+            let rook = match ch.to_ascii_lowercase() {
+                'k' if chess960 => (king + 1..base + 8).rev().find(is_rook),
+                'q' if chess960 => (base..king).find(is_rook),
+                'k' if king == base + 4 => Some(base + 7).filter(is_rook),
+                'q' if king == base + 4 => Some(base).filter(is_rook),
+                f @ 'a'..='h' if chess960 => Some(base + f as u8 - b'a').filter(is_rook),
+                _ => None,
+            };
+            if let Some(rook) = rook {
+                let i = 2 * c as usize + (rook < king) as usize;
+                self.castling_rights |= 1 << i;
+                rooks[i] = rook;
+            }
+        }
+        let mut c = Castling::new(self.king_sq, rooks, chess960);
+        for i in 0..4 {
+            if self.castling_rights >> i & 1 != 0 {
+                c.lost[rooks[i] as usize] |= 1 << i;
+                c.lost[self.king_sq[i / 2] as usize] |= 1 << i;
+            }
+        }
+        self.castling = c;
     }
 
     pub fn to_fen(&self) -> String {
@@ -304,17 +305,14 @@ impl Board {
         });
         fen.push(' ');
         let mut castling_str = String::new();
-        if self.castling_rights & 0b0001 != 0 {
-            castling_str.push('K');
-        }
-        if self.castling_rights & 0b0010 != 0 {
-            castling_str.push('Q');
-        }
-        if self.castling_rights & 0b0100 != 0 {
-            castling_str.push('k');
-        }
-        if self.castling_rights & 0b1000 != 0 {
-            castling_str.push('q');
+        for (i, letter) in ['K', 'Q', 'k', 'q'].into_iter().enumerate() {
+            if self.castling_rights >> i & 1 != 0 {
+                castling_str.push(match (self.castling.chess960, i) {
+                    (false, _) => letter,
+                    (true, 0 | 1) => (b'A' + self.castling.rook[i] % 8) as char,
+                    (true, _) => (b'a' + self.castling.rook[i] % 8) as char,
+                });
+            }
         }
         if castling_str.is_empty() {
             fen.push('-');
@@ -364,6 +362,14 @@ impl Board {
 
         self.piece_on[from as usize] = EMPTY_PIECE;
         self.piece_on[to as usize] = encode_piece(pt, c);
+    }
+
+    /// Castling: in Chess960 king and rook may trade squares or stay put.
+    fn move_both(&mut self, c: Color, king: (Square, Square), rook: (Square, Square)) {
+        self.remove_piece(PieceType::King, c, king.0);
+        self.remove_piece(PieceType::Rook, c, rook.0);
+        self.add_piece(PieceType::King, c, king.1);
+        self.add_piece(PieceType::Rook, c, rook.1);
     }
 
     fn add_piece(&mut self, pt: PieceType, c: Color, sq: Square) {
@@ -497,7 +503,12 @@ impl Board {
             }
         }
 
-        self.move_piece(moving_piece, us, from, to);
+        let castle = moves::is_castle(m).then(|| self.castling.rook_move(m));
+        if let Some((rf, rt)) = castle {
+            self.move_both(us, (from, to), (rf, rt));
+        } else {
+            self.move_piece(moving_piece, us, from, to);
+        }
         if moving_piece == PieceType::King {
             self.king_sq[us as usize] = to;
         }
@@ -524,18 +535,7 @@ impl Board {
             self.keys.toggle(PieceType::Pawn, us, pawn_key);
             self.keys.toggle(promo, us, promo_key);
             dirty.add = (encode_piece(promo, us), to);
-        } else if flag == moves::KING_CASTLE_FLAG {
-            let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
-            self.move_piece(PieceType::Rook, us, rf, rt);
-            let key = keys.pieces[PieceType::Rook as usize][us as usize][rf as usize]
-                ^ keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
-            hash ^= key;
-            self.keys.toggle(PieceType::Rook, us, key);
-            dirty.sub[0] = (encode_piece(PieceType::Rook, us), rf);
-            dirty.add = (encode_piece(PieceType::Rook, us), rt);
-        } else if flag == moves::QUEEN_CASTLE_FLAG {
-            let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
-            self.move_piece(PieceType::Rook, us, rf, rt);
+        } else if let Some((rf, rt)) = castle {
             let key = keys.pieces[PieceType::Rook as usize][us as usize][rf as usize]
                 ^ keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
             hash ^= key;
@@ -571,8 +571,7 @@ impl Board {
             self.fullmove_number += 1;
         }
 
-        self.castling_rights &= CASTLE_MASK[from as usize];
-        self.castling_rights &= CASTLE_MASK[to as usize];
+        self.castling_rights &= !(self.castling.lost[from as usize] | self.castling.lost[to as usize]);
         hash ^= keys.castling[self.castling_rights as usize];
 
         self.side_to_move = them;
@@ -612,15 +611,14 @@ impl Board {
             self.remove_piece(moving_piece, us, to);
             self.add_piece(PieceType::Pawn, us, to);
             moving_piece = PieceType::Pawn;
-        } else if flag == moves::KING_CASTLE_FLAG {
-            let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
-            self.move_piece(PieceType::Rook, us, rt, rf);
-        } else if flag == moves::QUEEN_CASTLE_FLAG {
-            let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
-            self.move_piece(PieceType::Rook, us, rt, rf);
         }
 
-        self.move_piece(moving_piece, us, to, from);
+        if moves::is_castle(m) {
+            let (rf, rt) = self.castling.rook_move(m);
+            self.move_both(us, (to, from), (rt, rf));
+        } else {
+            self.move_piece(moving_piece, us, to, from);
+        }
 
         if moving_piece == PieceType::King {
             self.king_sq[us as usize] = from;
@@ -831,7 +829,8 @@ impl Default for Board {
             plies_from_null: 0,
             nnue: nnue::NnueState::new(),
             king_sq: [4, 60],
-            piece_on: [EMPTY_PIECE; 64]
+            piece_on: [EMPTY_PIECE; 64],
+            castling: Castling::new([4, 60], [0; 4], false),
         }
     }
 }
@@ -914,9 +913,53 @@ mod tests {
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
             "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
             "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "1rk1r3/8/8/8/8/8/8/1RK3R1 w GBeb - 0 1",
+            "5kr1/5p2/8/8/8/8/8/3RKR2 w FDg - 0 1",
         ] {
-            walk(&mut Board::from_fen(fen).unwrap(), 2, &mut Vec::new());
+            walk(&mut Board::from_fen_960(fen).unwrap(), 2, &mut Vec::new());
         }
+    }
+
+    /// Known node counts of Chess960 positions, and hashes along the way.
+    #[test]
+    fn perft_chess960() {
+        for (fen, counts) in [
+            ("bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9", [21, 528, 12189]),
+            ("2nnrbkr/p1qppppp/8/1ppb4/6PP/3PP3/PPP2P2/BQNNRBKR w HEhe - 1 9", [21, 807, 18002]),
+            ("b1q1rrkb/pppppppp/3nn3/8/P7/1PPP4/4PPPP/BQNNRKRB w GE - 1 9", [20, 479, 10471]),
+        ] {
+            let mut b = Board::from_fen_960(fen).unwrap();
+            assert_eq!(b.to_fen(), fen);
+            for (d, n) in counts.into_iter().enumerate() {
+                assert_eq!(b.perft(d as u8 + 1), n, "{fen}");
+            }
+            assert_eq!((b.to_fen().as_str(), b.zobrist_hash), (fen, b.calculate_zobrist_hash()));
+        }
+    }
+
+    #[test]
+    fn chess960_castling() {
+        let castles = |fen: &str| {
+            let mut b = Board::from_fen_960(fen).unwrap();
+            let l = crate::search::legal_moves(&mut b);
+            l.into_iter().filter(|&m| moves::is_castle(m)).map(|m| {
+                b.make_move(m);
+                let s = (b.castling.format(m), b.to_fen().split(' ').next().unwrap().to_string());
+                b.unmake_move(m);
+                assert_eq!(b.to_fen().split(' ').next(), fen.split(' ').next());
+                s
+            }).collect::<Vec<_>>()
+        };
+        let one = |m: &str, p: &str| vec![(m.to_string(), p.to_string())];
+        // King and rook trade places; the king stays; the rook stays.
+        assert_eq!(castles("4k3/8/8/8/8/8/8/5KR1 w G - 0 1"), one("f1g1", "4k3/8/8/8/8/8/8/5RK1"));
+        assert_eq!(castles("4k3/8/8/8/8/8/8/6KR w H - 0 1"), one("g1h1", "4k3/8/8/8/8/8/8/5RK1"));
+        assert_eq!(castles("4k3/8/8/8/8/8/8/3RK3 w D - 0 1"), one("e1d1", "4k3/8/8/8/8/8/8/2KR4"));
+        // The rook shields its king from a1, so it may not leave.
+        assert_eq!(castles("4k3/8/8/8/8/8/8/rRK5 w B - 0 1"), vec![]);
+        // Something in the way, or an attacked square on the king's path.
+        assert_eq!(castles("4k3/8/8/8/8/8/8/1K1N1R2 w F - 0 1"), vec![]);
+        assert_eq!(castles("3rk3/8/8/8/8/8/8/1K3R2 w F - 0 1"), vec![]);
     }
 
     #[test]

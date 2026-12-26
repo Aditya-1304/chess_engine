@@ -55,6 +55,11 @@ pub fn is_promotion(m: Move) -> bool {
   flag(m) & 0b1000 != 0
 }
 
+#[inline(always)]
+pub fn is_castle(m: Move) -> bool {
+  matches!(flag(m), KING_CASTLE_FLAG | QUEEN_CASTLE_FLAG)
+}
+
 /// Gets the promotion piece type from a promotion move
 pub fn promotion_piece(m: Move) -> PieceType {
   match flag(m) & 0b0011 {

@@ -59,6 +59,19 @@ A change meant only to make the engine faster must not change the `bench` node c
 
 AdityaChess is a command-line engine and does not have its own graphical user interface (GUI). You should use it with a chess GUI like Arena, BanksiaGUI, or CuteChess, or connect it to Lichess using `lichess-bot`.
 
+### Options and commands
+
+| Option | What it does |
+| --- | --- |
+| `MultiPV` | Shows this many best lines instead of one |
+| `Skill Level` | 0 (weakest) to 20 (full strength); analysis with `go infinite` or `go mate` is always at full strength |
+| `UCI_Chess960` | Plays Chess960; castling is written as the king taking its own rook |
+| `UCI_ShowWDL` | Adds the chances of a win, draw and loss, out of 1000 |
+
+*   `go searchmoves e2e4 d2d4 depth 15` looks only at the given moves.
+*   `go mate 4` searches until it finds a mate in at most 4 moves.
+*   `go perft 5` counts the positions reachable in 5 moves.
+
 ### Using with Lichess-Bot
 
 To connect the engine to Lichess, you can use `lichess-bot`.

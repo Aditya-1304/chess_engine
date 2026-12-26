@@ -537,9 +537,9 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for fen in [START_FEN, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"] {
+        for fen in [START_FEN, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "1rk1r3/pppppppp/8/8/8/8/PPPPPPPP/1RK3R1 w GBeb - 0 1"] {
             for _ in 0..15 {
-                let mut b = Board::from_fen(fen).unwrap();
+                let mut b = Board::from_fen_960(fen).unwrap();
                 let mut made = Vec::new();
                 for _ in 0..120 {
                     let mut list = MoveList::new();
@@ -556,7 +556,7 @@ mod tests {
                     }
                     if rng() % 3 == 0 {
                         let fast = evaluate(&mut b);
-                        let mut fresh = Board::from_fen(&b.to_fen()).unwrap();
+                        let mut fresh = Board::from_fen_960(&b.to_fen()).unwrap();
                         ensure_computed(&mut fresh, Color::White);
                         ensure_computed(&mut fresh, Color::Black);
                         let us = fresh.side_to_move as usize;

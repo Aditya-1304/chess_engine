@@ -2,8 +2,8 @@
 //! `quit` are answered while a search is running.
 use crate::board::Board;
 use crate::book::OpeningBook;
-use crate::moves::{format, from_sq, is_promotion, promotion_piece, to_sq, Move};
-use crate::search::legal_moves;
+use crate::moves::{from_sq, is_promotion, promotion_piece, to_sq, Move};
+use crate::search::{legal_moves, FULL_SKILL};
 use crate::syzygy;
 use crate::thread::ThreadPool;
 use crate::timeman::{Clock, TimeManager};
@@ -22,6 +22,8 @@ struct Engine {
     board: Board,
     book: OpeningBook,
     own_book: bool,
+    chess960: bool,
+    skill: i32,
     overhead: u64,
 }
 
@@ -36,6 +38,8 @@ pub fn main_loop() {
             board: Board::from_fen(START_FEN).unwrap(),
             book: OpeningBook::new(&crate::find_resource("Perfect2023.bin")),
             own_book: true,
+            chess960: false,
+            skill: FULL_SKILL,
             overhead: DEFAULT_OVERHEAD,
         };
         if e.book.file.is_none() {
@@ -103,6 +107,10 @@ impl Engine {
                 println!("option name Clear Hash type button");
                 println!("option name OwnBook type check default true");
                 println!("option name Ponder type check default false");
+                println!("option name MultiPV type spin default 1 min 1 max 256");
+                println!("option name Skill Level type spin default {FULL_SKILL} min 0 max {FULL_SKILL}");
+                println!("option name UCI_Chess960 type check default false");
+                println!("option name UCI_ShowWDL type check default false");
                 println!("option name SyzygyPath type string default <empty>");
                 println!("option name Move Overhead type spin default {DEFAULT_OVERHEAD} min 0 max 5000");
                 if cfg!(feature = "tune") {
@@ -139,6 +147,10 @@ impl Engine {
             ("hash", Some(n)) => self.pool.resize(self.pool.num_threads(), n.clamp(1, 65536)),
             ("clear hash", _) => self.pool.clear(),
             ("ownbook", _) => self.own_book = value.eq_ignore_ascii_case("true"),
+            ("multipv", Some(n)) => self.pool.wants.lines = n.clamp(1, 256),
+            ("skill level", Some(n)) => self.skill = n.min(FULL_SKILL as usize) as i32,
+            ("uci_chess960", _) => self.chess960 = value.eq_ignore_ascii_case("true"),
+            ("uci_showwdl", _) => self.pool.wants.show_wdl = value.eq_ignore_ascii_case("true"),
             ("move overhead", Some(n)) => self.overhead = n.min(5000) as u64,
             ("syzygypath", _) if !value.is_empty() && value != "<empty>" => syzygy::init_global_syzygy(value),
             #[cfg(feature = "tune")]
@@ -153,21 +165,22 @@ impl Engine {
     }
 
     fn position(&mut self, mut t: SplitWhitespace) {
+        let parse = if self.chess960 { Board::from_fen_960 } else { Board::from_fen };
         let mut board = match t.next() {
             Some("startpos") => {
                 let _ = t.next(); // "moves"
-                Board::from_fen(START_FEN)
+                parse(START_FEN)
             }
             Some("fen") => {
                 let fen: Vec<&str> = t.by_ref().take_while(|&w| w != "moves").collect();
-                Board::from_fen(&fen.join(" "))
+                parse(&fen.join(" "))
             }
             _ => return,
         };
         match &mut board {
             Ok(b) => {
                 for s in t {
-                    let Some(m) = legal_moves(b).into_iter().find(|&m| format(m) == s) else {
+                    let Some(m) = legal_moves(b).into_iter().find(|&m| b.castling.format(m) == s) else {
                         println!("info string Ignoring illegal move {s} and everything after it");
                         break;
                     };
@@ -187,10 +200,20 @@ impl Engine {
         let mut clock = Clock::default();
         let mut depth = i32::MAX;
         let mut analysis = false;
+        let mut only = Vec::new();
+        let mut mate = 0;
+        let castling = self.board.castling;
+        let format = |m: Move| castling.format(m);
+        let legal = legal_moves(&mut self.board);
         let white = self.board.side_to_move == Color::White;
         while let Some(key) = t.next() {
             if key == "infinite" {
                 analysis = true;
+                continue;
+            }
+            // Moves may follow `searchmoves`; nothing else looks like one.
+            if let Some(&m) = legal.iter().find(|&&m| format(m) == key) {
+                only.push(m);
                 continue;
             }
             // Clocks can go negative in some GUIs; treat that as (almost) no time.
@@ -204,21 +227,35 @@ impl Engine {
                 "movestogo" => clock.moves_to_go = value(&mut t),
                 "movetime" => clock.move_time = value(&mut t),
                 "nodes" => clock.nodes = value(&mut t),
+                "mate" => mate = value(&mut t).map_or(0, |n| n.min(100) as i32),
+                "perft" => {
+                    self.perft(value(&mut t).map_or(1, |d| d.clamp(1, 20) as u8));
+                    return;
+                }
                 _ => {}
             }
         }
 
-        if self.own_book && !analysis {
-            if let Some(m) = self.book_move() {
+        // Only a plain request for a move can be answered without searching.
+        let plain = !analysis && mate == 0 && self.pool.wants.lines == 1;
+        let wanted = |m: &Move| only.is_empty() || only.contains(m);
+        if self.own_book && plain && !self.chess960 {
+            if let Some(m) = self.book_move().filter(wanted) {
                 println!("info string Book move");
                 wait_for_release();
                 println!("bestmove {}", format(m));
                 return;
             }
         }
-        if !analysis {
-            if let Some((m, wdl)) = syzygy::root_move(&mut self.board) {
-                println!("info depth 1 score cp {} pv {}", wdl * 20000, format(m));
+        if plain && self.skill == FULL_SKILL {
+            if let Some((m, wdl)) = syzygy::root_move(&mut self.board).filter(|(m, _)| wanted(m)) {
+                let chances = match (self.pool.wants.show_wdl, wdl) {
+                    (false, _) => "",
+                    (_, 1) => " wdl 1000 0 0",
+                    (_, 0) => " wdl 0 1000 0",
+                    _ => " wdl 0 0 1000",
+                };
+                println!("info depth 1 multipv 1 score cp {}{chances} pv {}", wdl * 20000, format(m));
                 wait_for_release();
                 println!("bestmove {}", format(m));
                 return;
@@ -226,6 +263,10 @@ impl Engine {
         }
 
         let tm = TimeManager::new(&clock, self.overhead, self.board.fullmove_number);
+        // Analysis is always done at full strength.
+        self.pool.wants.skill = if analysis || mate > 0 { FULL_SKILL } else { self.skill };
+        self.pool.wants.mate = mate;
+        self.pool.wants.only = only;
         let r = self.pool.search(&self.board, depth, tm, false);
         wait_for_release();
         match r.pv.first() {
@@ -235,6 +276,19 @@ impl Engine {
             },
             None => println!("bestmove 0000"),
         }
+    }
+
+    /// Counts the positions reachable in `depth` moves, for each first move.
+    fn perft(&mut self, depth: u8) {
+        let mut total = 0;
+        for m in legal_moves(&mut self.board) {
+            self.board.make_move(m);
+            let n = self.board.perft(depth - 1);
+            self.board.unmake_move(m);
+            println!("{}: {n}", self.board.castling.format(m));
+            total += n;
+        }
+        println!("Nodes searched: {total}");
     }
 
     /// The move to ponder on after `m`: from the line found, or else from the

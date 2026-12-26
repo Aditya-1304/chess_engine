@@ -2,7 +2,7 @@
 use crate::board::Board;
 use crate::history::{Histories, SharedHistories};
 use crate::moves::Move;
-use crate::search::{SearchResult, SearchThread, WIN_BOUND};
+use crate::search::{SearchResult, SearchThread, Wants, FULL_SKILL, WIN_BOUND};
 use crate::timeman::TimeManager;
 use crate::tt::TranspositionTable;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -69,9 +69,32 @@ fn elect(results: &[SearchResult]) -> usize {
     best
 }
 
+/// Lets a weak player overrate some moves: each line gets a random bonus, larger
+/// for lower skill, and the best sum is played. Returns whether that changed it.
+fn misjudge(r: &mut SearchResult, skill: i32, mut random: impl FnMut() -> f64) -> bool {
+    // Up to a pawn and a half.
+    let error = (FULL_SKILL - skill) as f64 * 16.0;
+    let mut top = r.score as f64 + error * random();
+    let mut pick = None;
+    for (i, l) in r.others.iter().enumerate() {
+        let v = l.score as f64 + error * random();
+        if v > top {
+            (top, pick) = (v, Some(i));
+        }
+    }
+    let Some(i) = pick else { return false };
+    let l = &mut r.others[i];
+    std::mem::swap(&mut r.score, &mut l.score);
+    std::mem::swap(&mut r.depth, &mut l.depth);
+    std::mem::swap(&mut r.pv, &mut l.pv);
+    true
+}
+
 pub struct ThreadPool {
     pub shared: Arc<SharedState>,
     threads: Vec<SearchThread>,
+    /// Applies to every search from now on.
+    pub wants: Wants,
     hash_mb: usize,
 }
 
@@ -80,7 +103,7 @@ impl ThreadPool {
     pub fn new(threads: usize, hash_mb: usize, stop: Arc<AtomicBool>) -> Self {
         let shared = SharedState::new(threads, hash_mb, stop);
         let threads = (0..threads).map(|id| SearchThread::new(id, Arc::clone(&shared))).collect();
-        ThreadPool { shared, threads, hash_mb }
+        ThreadPool { shared, threads, wants: Wants::default(), hash_mb }
     }
 
     pub fn resize(&mut self, threads: usize, hash_mb: usize) {
@@ -91,7 +114,8 @@ impl ThreadPool {
         // Free the old table first so both never exist at once.
         self.threads.clear();
         self.shared = SharedState::new(1, 1, Arc::clone(&stop));
-        *self = ThreadPool::new(threads, hash_mb, stop);
+        let wants = std::mem::take(&mut self.wants);
+        *self = ThreadPool { wants, ..ThreadPool::new(threads, hash_mb, stop) };
     }
 
     pub fn num_threads(&self) -> usize {
@@ -106,9 +130,15 @@ impl ThreadPool {
         self.shared.nodes.store(0, Relaxed);
         self.shared.stop_votes.store(0, Relaxed);
         self.shared.tt.new_search();
+        // A weaker player sees less far and chooses among more moves.
+        let skill = self.wants.skill;
+        let weak = skill < FULL_SKILL;
+        let depth = if weak { depth.min(skill + 1) } else { depth };
+        let lines = if weak { self.wants.lines.max(4) } else { self.wants.lines };
         for t in &mut self.threads {
             t.tm = tm.clone();
             t.silent = silent;
+            t.wants = Wants { lines, shown: self.wants.lines, ..self.wants.clone() };
         }
         let stop = Arc::clone(&self.shared.stop);
         let results: Vec<SearchResult> = std::thread::scope(|s| {
@@ -134,11 +164,16 @@ impl ThreadPool {
         });
 
         let best = elect(&results);
-        if (best != 0 || results[0].unreported) && !silent {
-            // Keep the last line shown consistent with the move played.
-            self.threads[0].report(&results[best]);
+        let mut unreported = best != 0 || results[0].unreported;
+        let mut result = results.into_iter().nth(best).unwrap();
+        if weak {
+            unreported |= misjudge(&mut result, skill, || rand::random::<f64>());
         }
-        results.into_iter().nth(best).unwrap()
+        if unreported && !silent {
+            // Keep the last line shown consistent with the move played.
+            self.threads[0].report(&result);
+        }
+        result
     }
 
     pub fn clear(&mut self) {
@@ -162,6 +197,19 @@ mod tests {
 
     fn result(mv: Move, score: i32, depth: i32) -> SearchResult {
         SearchResult { score, depth, pv: vec![mv], ..Default::default() }
+    }
+
+    #[test]
+    fn weak_players_err_within_limits() {
+        let line = |mv, score| crate::search::Line { score, depth: 5, pv: vec![mv] };
+        let make = || SearchResult { others: vec![line(2, 90), line(3, -900)], ..result(1, 100, 5) };
+        let mut r = make();
+        let mut rolls = [0.0, 1.0, 1.0].into_iter();
+        assert!(misjudge(&mut r, 0, || rolls.next().unwrap()));
+        assert_eq!((r.pv[0], r.score, r.others[0].pv[0], r.others[0].score), (2, 90, 1, 100));
+        // A blunder this large is seen even at the lowest level.
+        let mut rolls = [0.0, 0.0, 1.0].into_iter();
+        assert!(!misjudge(&mut make(), 0, || rolls.next().unwrap()));
     }
 
     #[test]

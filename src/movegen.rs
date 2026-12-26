@@ -239,9 +239,7 @@ pub fn generate_quiets(board: &Board, list: &mut MoveList) {
     if rights != 0 {
         for flag in [moves::KING_CASTLE_FLAG, moves::QUEEN_CASTLE_FLAG] {
             if can_castle(board, flag) {
-                let k = board.king_sq[us as usize];
-                let to = if flag == moves::KING_CASTLE_FLAG { k + 2 } else { k - 2 };
-                list.push(moves::new(k, to, flag));
+                list.push(moves::new(board.king_sq[us as usize], castle_target(us, flag), flag));
             }
         }
     }
@@ -275,17 +273,16 @@ fn generate_piece_moves(board: &Board, targets: Bitboard, flag: u16, list: &mut 
 /// Rights, empty path, and no attacked square on the king's way.
 fn can_castle(board: &Board, flag: u16) -> bool {
     let us = board.side_to_move;
-    let them = us.flip();
-    let base: Square = if us == Color::White { 0 } else { 56 };
-    let king_side = flag == moves::KING_CASTLE_FLAG;
-    let right = (if king_side { 1 } else { 2 }) << (2 * us as u8);
-    let path: u64 = if king_side { 0x60 } else { 0x0E };
-    let step = if king_side { [5, 6] } else { [3, 2] };
-    board.castling_rights & right != 0
-        && board.occupancy[2] & (path << base) == 0
-        && !is_square_attacked(board, base + 4, them)
-        && !is_square_attacked(board, base + step[0], them)
-        && !is_square_attacked(board, base + step[1], them)
+    let i = 2 * us as usize + (flag == moves::QUEEN_CASTLE_FLAG) as usize;
+    board.castling_rights >> i & 1 != 0
+        && board.occupancy[2] & board.castling.empty[i] == 0
+        && !bits(board.castling.safe[i]).any(|sq| is_square_attacked(board, sq, us.flip()))
+}
+
+/// Where the king ends up.
+#[inline(always)]
+fn castle_target(us: Color, flag: u16) -> Square {
+    56 * us as Square + if flag == moves::KING_CASTLE_FLAG { 6 } else { 2 }
 }
 
 /// Whether `generate_pseudo_legal_moves` would produce `m`. Used to vet moves
@@ -326,8 +323,9 @@ pub fn is_pseudo_legal(board: &Board, m: moves::Move) -> bool {
     match flag {
         moves::QUIET_MOVE_FLAG => empty && piece_attacks(pt, from, occ) >> to & 1 != 0,
         moves::CAPTURE_FLAG => hits_theirs && piece_attacks(pt, from, occ) >> to & 1 != 0,
-        moves::KING_CASTLE_FLAG => pt == PieceType::King && to == from + 2 && can_castle(board, flag),
-        moves::QUEEN_CASTLE_FLAG => pt == PieceType::King && to + 2 == from && can_castle(board, flag),
+        moves::KING_CASTLE_FLAG | moves::QUEEN_CASTLE_FLAG => {
+            pt == PieceType::King && to == castle_target(us, flag) && can_castle(board, flag)
+        }
         _ => false,
     }
 }
