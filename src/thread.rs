@@ -147,6 +147,7 @@ impl ThreadPool {
         for t in &mut self.threads {
             t.hist = Histories::new(Arc::clone(&self.shared.histories));
             t.last_score = crate::search::NONE;
+            t.tt_trust = 0;
         }
     }
 

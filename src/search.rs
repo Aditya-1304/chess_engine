@@ -28,6 +28,8 @@ const TB_WIN: i32 = 31000;
 /// Scores at or beyond this are proven wins (mate or tablebase).
 pub const WIN_BOUND: i32 = TB_WIN - 2 * MAX_PLY as i32;
 
+const TRUST_MAX: i32 = 8192;
+
 /// Entries kept below ply 0 so that `ply - 6` lookups need no bounds logic.
 const OFFSET: usize = 6;
 
@@ -115,6 +117,13 @@ pub struct SearchThread {
     root_score: i32,
     /// How often the best move changed lately; older changes count for less.
     best_changes: f64,
+    /// Width of the window the root is searched with.
+    root_delta: i32,
+    /// Added to the evaluation, by side to move: whoever stands better at the
+    /// root should look for a fight, the other side for calm.
+    optimism: [i32; 2],
+    /// How often stored moves turn out best lately, up to `TRUST_MAX` either way.
+    pub tt_trust: i32,
     /// Score of the previous search of this game, or `NONE`.
     pub last_score: i32,
     stopped: bool,
@@ -145,9 +154,14 @@ fn score_to_tt(s: i32, ply: usize) -> i32 {
     }
 }
 
-fn score_from_tt(s: i32, ply: usize) -> i32 {
+/// `clock` is the number of plies since the last capture or pawn move. A win too
+/// far away to arrive before the fifty-move rule is not taken as proven.
+fn score_from_tt(s: i32, ply: usize, clock: u8) -> i32 {
+    let far = |s: i32| (if s >= MATE_BOUND { MATE } else { TB_WIN }) - s > 100 - clock as i32;
     match s {
         _ if s == NONE => NONE,
+        _ if is_win(s) && far(s) => WIN_BOUND - 1,
+        _ if is_loss(s) && far(-s) => -WIN_BOUND + 1,
         _ if is_win(s) => s - ply as i32,
         _ if is_loss(s) => s + ply as i32,
         _ => s,
@@ -199,6 +213,9 @@ impl SearchThread {
             root_best: 0,
             root_score: NONE,
             best_changes: 0.0,
+            root_delta: INF,
+            optimism: [0; 2],
+            tt_trust: 0,
             last_score: NONE,
             stopped: false,
             tb: None,
@@ -266,11 +283,16 @@ impl SearchThread {
                 alpha = (prev_score - delta).max(-INF);
                 beta = (prev_score + delta).min(INF);
             }
+            let lean = p::optimism() * avg_score / (avg_score.abs() + 250);
+            let us = board.side_to_move as usize;
+            self.optimism[us] = lean;
+            self.optimism[1 - us] = -lean;
             let mut fail_highs = 0;
             let score = loop {
                 let d = (depth - fail_highs).max(1);
                 self.root_best = if depth > 1 { best.pv[0] } else { 0 };
                 self.root_score = NONE;
+                self.root_delta = beta - alpha;
                 let s = self.search::<true>(board, alpha, beta, d, 0, false);
                 if self.stopped {
                     break s;
@@ -390,10 +412,11 @@ impl SearchThread {
         )
     }
 
-    /// Applies history correction and fades towards a draw as the 50-move rule nears.
+    /// Applies optimism and history correction, and fades towards a draw as the 50-move rule nears.
     #[inline(always)]
     fn adjust_eval(&self, b: &Board, raw: i32, correction: i32) -> i32 {
-        let v = raw * (220 - b.halfmove_clock.min(100) as i32) / 220;
+        let lean = self.optimism[b.side_to_move as usize] * (8 + b.occupancy[2].count_ones() as i32) / 100;
+        let v = (raw + lean) * (220 - b.halfmove_clock.min(100) as i32) / 220;
         (v + correction).clamp(-WIN_BOUND + 1, WIN_BOUND - 1)
     }
 
@@ -405,6 +428,11 @@ impl SearchThread {
             let before = if i > OFFSET + 1 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
             self.hist.update_cont(&before, last.piece_to, -stat_bonus(depth) * p::refuted_mul() / 1024);
         }
+    }
+
+    fn trust_tt(&mut self, bonus: i32) {
+        let b = bonus.clamp(-TRUST_MAX, TRUST_MAX);
+        self.tt_trust += b - self.tt_trust * b.abs() / TRUST_MAX;
     }
 
     /// Whether what is stored for the position after `m` supports a cutoff based
@@ -500,7 +528,7 @@ impl SearchThread {
         let tt = if excluded == 0 { self.shared.tt.probe(hash) } else { None };
         // Other threads overwrite the root's entry, so the root uses its own move.
         let tt_move = if root && self.root_best != 0 { self.root_best } else { tt.map_or(0, |t| t.mv) };
-        let tt_score = tt.map_or(NONE, |t| score_from_tt(t.score, ply));
+        let tt_score = tt.map_or(NONE, |t| score_from_tt(t.score, ply, b.halfmove_clock));
         let tt_bound = tt.map_or(Bound::None, |t| t.bound);
         let tt_depth = tt.map_or(-1, |t| t.depth);
         let tt_noisy = tt_move != 0 && moves::is_noisy(tt_move);
@@ -611,13 +639,19 @@ impl SearchThread {
         self.stack[i].double_ext = if root { 0 } else { self.stack[i - 1].double_ext };
 
         // Is our position better than it was at our previous turn?
-        let improving = !in_check && {
+        let (improving, improvement) = {
             let before = if self.stack[i - 2].static_eval != NONE {
                 self.stack[i - 2].static_eval
             } else {
                 self.stack[i - 4].static_eval
             };
-            before == NONE || static_eval > before
+            if in_check {
+                (false, 0)
+            } else if before == NONE {
+                (true, 0)
+            } else {
+                (static_eval > before, static_eval - before)
+            }
         };
 
         if !in_check && excluded == 0 {
@@ -654,7 +688,7 @@ impl SearchThread {
             }
 
             // Reverse futility: so far ahead that the opponent will avoid this.
-            if depth <= 9
+            if depth <= p::rfp_depth()
                 && !tt_pv
                 && !is_decisive(eval)
                 && !is_loss(beta)
@@ -699,6 +733,9 @@ impl SearchThread {
                     if v >= beta {
                         return s;
                     }
+                } else if s >= beta - p::nmp_near() {
+                    // Passing almost holds, so a real move most likely does.
+                    depth -= 1;
                 }
             }
 
@@ -715,23 +752,36 @@ impl SearchThread {
                         continue;
                     }
                     let mut s = -self.qsearch::<false>(b, -pc_beta, -pc_beta + 1, ply + 1);
-                    if s >= pc_beta && depth > 5 {
-                        s = -self.search::<false>(b, -pc_beta, -pc_beta + 1, depth - 4, ply + 1, !cut_node);
+                    // The more the capture wins, the less depth it takes to believe
+                    // it, provided it also beats a higher bar.
+                    let full = depth - 4 - improving as i32;
+                    let mut d = full;
+                    let mut bar = pc_beta;
+                    if s >= pc_beta && full > 0 {
+                        d = (full - (s - pc_beta) / p::pc_step()).max(0);
+                        if d > 0 && d < full && !is_decisive(s) {
+                            bar = pc_beta + p::pc_step() * 2 / 3 * (full - d);
+                            s = -self.search::<false>(b, -bar, -bar + 1, d, ply + 1, !cut_node);
+                        }
+                        if d == full || s < bar {
+                            (d, bar) = (full, pc_beta);
+                            s = -self.search::<false>(b, -bar, -bar + 1, d, ply + 1, !cut_node);
+                        }
                     }
                     b.unmake_move(m);
                     if self.stopped {
                         return 0;
                     }
-                    if s >= pc_beta {
+                    if s >= bar {
                         self.shared.tt.store(hash, TTData {
                             mv: m,
                             score: score_to_tt(s, ply),
                             eval: raw_eval,
-                            depth: depth - 3,
+                            depth: d.max(0) + 1,
                             bound: Bound::Lower,
                             pv: tt_pv,
                         });
-                        return if is_decisive(s) { s } else { s - (pc_beta - beta) };
+                        return if is_decisive(s) { s } else { s - (bar - beta) };
                     }
                 }
             }
@@ -763,6 +813,8 @@ impl SearchThread {
         let alpha_orig = alpha;
         let mut quiets = Tried::new();
         let mut noisies = Tried::new();
+        // Best score without the stored move, and the score of that move.
+        let (mut others, mut tt_result) = (NONE, NONE);
         let us = b.side_to_move;
         let has_pieces = b.has_non_pawn_material(us);
 
@@ -840,20 +892,34 @@ impl SearchThread {
                 if self.stopped {
                     return 0;
                 }
+                others = s;
                 if s < s_beta {
                     ext = 1;
-                    if !PV && s < s_beta - p::se_double() && self.stack[i].double_ext < 12 {
+                    let double = p::se_double() - p::se_trust() * self.tt_trust / TRUST_MAX;
+                    if !PV && s < s_beta - double && self.stack[i].double_ext < 12 {
                         ext = 2 + (!noisy && s < s_beta - p::se_triple()) as i32;
                         self.stack[i].double_ext += 1;
                     }
                 } else if s >= beta && !is_decisive(s) {
                     // Several moves beat beta: multi-cut.
+                    self.trust_tt(-400 - 100 * depth);
                     return s;
                 } else if tt_score >= beta {
                     ext = -2 - !PV as i32;
                 } else if cut_node {
                     ext = -2;
                 }
+            } else if !root
+                && m == tt_move
+                && excluded == 0
+                && depth < 7
+                && cut_node
+                && !in_check
+                && eval <= alpha - p::ldse_margin()
+                && ply < 2 * self.root_depth as usize
+            {
+                // A stored move expected to turn a bad position around.
+                ext = 1;
             }
 
             let nodes_before = self.nodes;
@@ -867,7 +933,15 @@ impl SearchThread {
             let mut s = NONE;
             if depth >= 2 && count > 1 + root as usize {
                 r += p::lmr_off();
-                r -= 1024 * PV as i32;
+                if PV {
+                    // Wide windows matter more than those left after a good move.
+                    r -= p::lmr_pv() + p::lmr_window() * (beta - alpha).min(self.root_delta) / self.root_delta;
+                }
+                r -= (p::lmr_gain() * improvement.clamp(-1000, 1000) / 128).clamp(-240, 1100);
+                if others != NONE && tt_result != NONE {
+                    // The stored move is far ahead of the rest.
+                    r += (p::lmr_forced() * (tt_result - others - 185).clamp(0, 1000) / 128).min(2000);
+                }
                 r += p::lmr_cut() * cut_node as i32 + p::lmr_no_move() * (cut_node && tt_move == 0) as i32;
                 if tt_pv {
                     r -= p::lmr_ttpv();
@@ -887,6 +961,10 @@ impl SearchThread {
                 r -= p::lmr_check() * b.in_check() as i32;
                 r -= correction.abs() * 6;
                 r -= history * 16 / p::lmr_hist() + p::lmr_noisy() * noisy as i32;
+
+                if !PV && !cut_node {
+                    r += r * p::lmr_all() / (256 * depth + 286);
+                }
 
                 let d = (new_depth - r / 1024).clamp(1, new_depth.max(1) + (PV || cut_node) as i32 * (r < -1024) as i32);
                 self.stack[i].reduction = new_depth - d;
@@ -920,6 +998,9 @@ impl SearchThread {
                 return 0;
             }
 
+            if m == tt_move {
+                tt_result = s;
+            }
             if root {
                 let spent = self.nodes - nodes_before;
                 if let Some(rm) = self.root_moves.iter_mut().find(|rm| rm.mv == m) {
@@ -945,7 +1026,7 @@ impl SearchThread {
                     alpha = s;
                     // Later moves only have to be refuted.
                     if depth > 3 && depth < 12 && !is_decisive(s) {
-                        depth -= 1;
+                        depth -= p::raise_cut();
                     }
                 }
             }
@@ -966,7 +1047,11 @@ impl SearchThread {
             };
         }
 
-        if best_move != 0 && best >= beta {
+        if !PV && best_move != 0 && tt_move != 0 && excluded == 0 {
+            self.trust_tt(if best_move == tt_move { 800 } else { -800 });
+        }
+        // A move that only raised alpha is worth remembering too.
+        if best_move != 0 {
             let bonus = stat_bonus(depth + (best > beta + 100) as i32);
             let malus = -stat_bonus(depth);
             if moves::is_noisy(best_move) {
@@ -974,18 +1059,20 @@ impl SearchThread {
             } else {
                 self.hist.update_quiet(b, best_move, &prev, threats.all, bonus);
                 self.hist.update_low_ply(ply, best_move, bonus);
-                for &m in quiets.as_slice() {
+                for (n, &m) in quiets.as_slice().iter().enumerate() {
+                    // The later a move was tried, the less there is to learn.
+                    let malus = malus * 12 / (12 + n as i32);
                     self.hist.update_quiet(b, m, &prev, threats.all, malus);
                     self.hist.update_low_ply(ply, m, malus);
                 }
             }
-            if !root {
+            if !root && best >= beta {
                 self.punish_refuted(i, depth, 1);
             }
             for &m in noisies.as_slice() {
                 self.hist.update_capture(b, m, threats.all, malus);
             }
-        } else if best_move == 0 && !root {
+        } else if !root {
             // Everything failed low: the opponent's last move was a good one.
             let last = self.stack[i - 1];
             if moves::is_noisy(last.mv) {
@@ -1064,7 +1151,7 @@ impl SearchThread {
 
         let hash = b.zobrist_hash;
         let tt = self.shared.tt.probe(hash);
-        let tt_score = tt.map_or(NONE, |t| score_from_tt(t.score, ply));
+        let tt_score = tt.map_or(NONE, |t| score_from_tt(t.score, ply, b.halfmove_clock));
         let tt_bound = tt.map_or(Bound::None, |t| t.bound);
         let tt_move = tt.map_or(0, |t| t.mv);
         let tt_pv = PV || tt.is_some_and(|t| t.pv);

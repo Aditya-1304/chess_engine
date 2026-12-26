@@ -52,7 +52,7 @@ params! {
     lmr_ttpv = 900, 0, 2000, 100;
     lmr_cut = 1900, 500, 3500, 150;
     lmr_ttcap = 900, 0, 2000, 100;
-    lmr_imp = 600, 0, 1500, 80;
+    lmr_imp = 400, 0, 1500, 80;
     lmr_cutoff = 900, 0, 2000, 100;
     lmr_check = 900, 0, 2000, 100;
     lmr_noisy = 700, 0, 2000, 90;
@@ -73,4 +73,16 @@ params! {
     bonus_max = 1700, 800, 3000, 130;
     qs_moves = 3, 1, 8, 1;
     nmp_base = 4096, 2500, 8000, 300;
+    rfp_depth = 18, 6, 24, 1;
+    raise_cut = 3, 1, 3, 1;
+    lmr_gain = 256, 0, 800, 40;
+    lmr_pv = 640, 0, 1600, 80;
+    lmr_window = 512, 0, 1500, 70;
+    lmr_all = 268, 0, 800, 40;
+    lmr_forced = 512, 0, 1200, 60;
+    se_trust = 48, 0, 160, 10;
+    ldse_margin = 25, 0, 200, 12;
+    pc_step = 300, 120, 700, 30;
+    optimism = 120, 0, 300, 15;
+    nmp_near = 57, 0, 200, 12;
 }

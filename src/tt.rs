@@ -36,16 +36,33 @@ pub struct TTData {
 }
 
 /// `data`: move 16 | score 16 | eval 16 | depth 8 | generation 5, pv 1, bound 2.
-/// `key` holds hash ^ data, so an entry torn by a concurrent write from another
-/// thread fails verification instead of returning a mix of two positions.
-#[repr(C)]
-struct Entry {
-    key: AtomicU64,
-    data: AtomicU64,
+/// `keys` packs a 21-bit check per entry, made from hash and data together: an
+/// entry torn by a concurrent write from another thread most likely fails it
+/// instead of returning a mix of two positions.
+#[repr(C, align(32))]
+struct Cluster {
+    keys: AtomicU64,
+    data: [AtomicU64; ENTRIES],
 }
 
-#[repr(C, align(64))]
-struct Cluster([Entry; 4]);
+const ENTRIES: usize = 3;
+const KEY_BITS: usize = 21;
+const KEY_MASK: u64 = (1 << KEY_BITS) - 1;
+const _: () = assert!(std::mem::size_of::<Cluster>() == 32);
+
+/// The low hash bits, as the high ones choose the cluster.
+#[inline(always)]
+fn check(hash: u64, data: u64) -> u64 {
+    (hash ^ data ^ data >> 21 ^ data >> 42) & KEY_MASK
+}
+
+impl Cluster {
+    /// Whether `data`, found in slot `i`, belongs to `hash`.
+    #[inline(always)]
+    fn matches(keys: u64, i: usize, hash: u64, data: u64) -> bool {
+        data != 0 && keys >> (i * KEY_BITS) & KEY_MASK == check(hash, data)
+    }
+}
 
 const GENERATIONS: u8 = 32;
 
@@ -99,9 +116,11 @@ impl TranspositionTable {
 
     #[inline]
     pub fn probe(&self, hash: u64) -> Option<TTData> {
-        for e in &self.cluster(hash).0 {
-            let data = e.data.load(Relaxed);
-            if e.key.load(Relaxed) ^ data == hash && data != 0 {
+        let cluster = self.cluster(hash);
+        let keys = cluster.keys.load(Relaxed);
+        for (i, e) in cluster.data.iter().enumerate() {
+            let data = e.load(Relaxed);
+            if Cluster::matches(keys, i, hash, data) {
                 return Some(TTData {
                     mv: data as u16,
                     score: (data >> 16) as i16 as i32,
@@ -123,15 +142,16 @@ impl TranspositionTable {
     pub fn store(&self, hash: u64, mut d: TTData) {
         let generation = self.generation.load(Relaxed);
         let cluster = self.cluster(hash);
-        let mut slot = &cluster.0[0];
+        let keys = cluster.keys.load(Relaxed);
+        let mut slot = 0;
         let mut worst = i32::MAX;
-        for e in &cluster.0 {
-            let data = e.data.load(Relaxed);
+        for (i, e) in cluster.data.iter().enumerate() {
+            let data = e.load(Relaxed);
             if data == 0 {
-                slot = e;
+                slot = i;
                 break;
             }
-            if e.key.load(Relaxed) ^ data == hash {
+            if Cluster::matches(keys, i, hash, data) {
                 if d.mv == 0 {
                     d.mv = data as u16;
                 }
@@ -142,13 +162,13 @@ impl TranspositionTable {
                 {
                     return;
                 }
-                slot = e;
+                slot = i;
                 break;
             }
             let worth = depth_of(data) - 8 * age(data, generation);
             if worth < worst {
                 worst = worth;
-                slot = e;
+                slot = i;
             }
         }
         let data = d.mv as u64
@@ -158,14 +178,17 @@ impl TranspositionTable {
             | (d.bound as u64) << 56
             | (d.pv as u64) << 58
             | (generation as u64) << 59;
-        slot.key.store(hash ^ data, Relaxed);
-        slot.data.store(data, Relaxed);
+        let shift = slot * KEY_BITS;
+        cluster.keys.store(keys & !(KEY_MASK << shift) | check(hash, data) << shift, Relaxed);
+        cluster.data[slot].store(data, Relaxed);
     }
 
     pub fn clear(&self) {
-        for e in self.table.iter().flat_map(|c| &c.0) {
-            e.key.store(0, Relaxed);
-            e.data.store(0, Relaxed);
+        for c in &self.table {
+            c.keys.store(0, Relaxed);
+            for e in &c.data {
+                e.store(0, Relaxed);
+            }
         }
         self.generation.store(0, Relaxed);
     }
@@ -173,14 +196,41 @@ impl TranspositionTable {
     /// Permille of sampled entries written during the current search.
     pub fn hashfull(&self) -> usize {
         let g = self.generation.load(Relaxed);
-        self.table
+        let sample = &self.table[..1000];
+        let used = sample
             .iter()
-            .take(250)
-            .flat_map(|c| &c.0)
+            .flat_map(|c| &c.data)
             .filter(|e| {
-                let d = e.data.load(Relaxed);
+                let d = e.load(Relaxed);
                 d != 0 && age(d, g) == 0
             })
-            .count()
+            .count();
+        used / ENTRIES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_and_finds() {
+        let tt = TranspositionTable::new(1);
+        // Same cluster, different low bits: all three fit side by side.
+        for i in 1..=3u64 {
+            let d = TTData { mv: i as u16, score: -(i as i32) * 100, eval: 7, depth: i as i32, bound: Bound::Lower, pv: i == 2 };
+            tt.store(0xABCD << 48 | i, d);
+        }
+        for i in 1..=3u64 {
+            let d = tt.probe(0xABCD << 48 | i).unwrap();
+            assert_eq!((d.mv, d.score, d.eval, d.depth), (i as u16, -(i as i32) * 100, 7, i as i32));
+            assert!(d.bound == Bound::Lower && d.pv == (i == 2));
+        }
+        // A fourth replaces the shallowest.
+        tt.store(0xABCD << 48 | 9, TTData { mv: 9, score: 0, eval: 0, depth: 5, bound: Bound::Exact, pv: false });
+        assert!(tt.probe(0xABCD << 48 | 1).is_none());
+        assert!(tt.probe(0xABCD << 48 | 2).is_some() && tt.probe(0xABCD << 48 | 9).is_some());
+        tt.clear();
+        assert!(tt.probe(0xABCD << 48 | 9).is_none());
     }
 }

@@ -2,7 +2,7 @@
 use crate::board::Board;
 use crate::movegen;
 use crate::moves::{self, Move};
-use crate::types::PieceType;
+use crate::types::{Color, PieceType};
 
 /// Exchange values, on the same scale as the network output.
 pub const PIECE_VALUE: [i32; 6] = [208, 781, 825, 1276, 2538, 0];
@@ -23,8 +23,70 @@ pub fn gain(board: &Board, m: Move) -> i32 {
     v
 }
 
+/// Pieces of `side` that can capture on `to` without exposing their king to a
+/// slider, given the pieces left in `occ`. The king itself is always included.
+#[inline(always)]
+fn free_to_capture(board: &Board, side: Color, to: u8, occ: u64, diagonal: u64, straight: u64) -> u64 {
+    let king = board.king_sq[side as usize];
+    // Whatever stands on `to` is being captured, so it cannot pin.
+    let enemy = board.occupancy[side.flip() as usize] & occ & !(1 << to);
+    let mut snipers = enemy & (diagonal & DIAGONALS[king as usize] | straight & LINES[king as usize]);
+    let mut free = !0;
+    while snipers != 0 {
+        let blockers = BETWEEN[king as usize][snipers.trailing_zeros() as usize] & occ;
+        if blockers == 0 {
+            // Already in check from here: only the king can do something.
+            return 1 << king;
+        }
+        if blockers & (blockers - 1) == 0 {
+            free &= !blockers;
+        }
+        snipers &= snipers - 1;
+    }
+    free
+}
+
+/// Squares on the same diagonals, and on the same rank or file, as each square.
+static DIAGONALS: [u64; 64] = rays(true);
+static LINES: [u64; 64] = rays(false);
+
+/// Squares strictly between two squares on a common line, else none.
+static BETWEEN: [[u64; 64]; 64] = {
+    let mut t = [[0; 64]; 64];
+    let mut i = 0;
+    while i < 64 * 64 {
+        let (a, b) = (i / 64, i % 64);
+        let (dr, df) = ((b / 8) as i32 - (a / 8) as i32, (b % 8) as i32 - (a % 8) as i32);
+        if dr == 0 || df == 0 || dr == df || dr == -df {
+            let step = dr.signum() * 8 + df.signum();
+            let mut s = a as i32 + step;
+            while a != b && s != b as i32 {
+                t[a][b] |= 1 << s;
+                s += step;
+            }
+        }
+        i += 1;
+    }
+    t
+};
+
+const fn rays(diagonal: bool) -> [u64; 64] {
+    let mut t = [0; 64];
+    let mut i = 0;
+    while i < 64 * 64 {
+        let (a, b) = (i / 64, i % 64);
+        let (dr, df) = ((a / 8) as i32 - (b / 8) as i32, (a % 8) as i32 - (b % 8) as i32);
+        let on = if diagonal { dr == df || dr == -df } else { dr == 0 || df == 0 };
+        if a != b && on {
+            t[a] |= 1 << b;
+        }
+        i += 1;
+    }
+    t
+}
+
 /// Whether the capture sequence started by `m` nets at least `threshold` with
-/// best play from both sides. Pins are ignored.
+/// best play from both sides. Pieces that would expose their king stay out.
 pub fn see_ge(board: &Board, m: Move, threshold: i32) -> bool {
     let (from, to) = (moves::from_sq(m), moves::to_sq(m));
     let mut swap = gain(board, m) - threshold;
@@ -46,7 +108,7 @@ pub fn see_ge(board: &Board, m: Move, threshold: i32) -> bool {
     let diagonal = by_type(PieceType::Bishop) | by_type(PieceType::Queen);
     let straight = by_type(PieceType::Rook) | by_type(PieceType::Queen);
     let pawns = board.pieces[PieceType::Pawn as usize];
-    use crate::types::Color::{Black, White};
+    use Color::{Black, White};
     let mut attackers = movegen::pawn_attacks(Black, to) & pawns[0]
         | movegen::pawn_attacks(White, to) & pawns[1]
         | movegen::knight_attacks(to) & by_type(PieceType::Knight)
@@ -59,7 +121,10 @@ pub fn see_ge(board: &Board, m: Move, threshold: i32) -> bool {
     loop {
         side = side.flip();
         attackers &= occ;
-        let ours = attackers & board.occupancy[side as usize];
+        let mut ours = attackers & board.occupancy[side as usize];
+        if ours != 0 {
+            ours &= free_to_capture(board, side, to, occ, diagonal, straight);
+        }
         if ours == 0 {
             return winning;
         }
@@ -105,7 +170,7 @@ mod tests {
                 }
                 let attacker = b.piece_type_on_unchecked(moves::from_sq(m)) as u8;
                 b.make_move(m);
-                let ok = attacker != PieceType::King as u8 || !b.was_illegal();
+                let ok = !b.was_illegal();
                 b.unmake_move(m);
                 if ok && least.is_none_or(|(a, _)| attacker < a) {
                     least = Some((attacker, m));
@@ -134,6 +199,12 @@ mod tests {
             "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
             "1k1r3q/1ppn3p/p4b2/4p3/8/P2N2P1/1PP1R1BP/2K1Q3 w - - 0 1",
             "r1bq1rk1/ppp1bppp/2n1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 b - - 0 1",
+            // Pinned defenders, a pin along the capture, a pinner that leaves.
+            "4k3/4n3/8/3p4/8/2N5/8/4RK2 w - - 0 1",
+            "3k4/3r4/8/3p4/8/2N5/3R4/3K4 w - - 0 1",
+            "4k3/8/2n5/1B2p3/3P4/5N2/8/4K3 w - - 0 1",
+            "r3k3/4b3/5n2/3p4/2B5/2N5/4R3/4K3 w - - 0 1",
+            "2r1k3/1b2n3/8/3p4/4P3/2N5/6B1/4RK2 w - - 0 1",
         ] {
             let mut b = Board::from_fen(fen).unwrap();
             let mut list = moves::MoveList::new();
