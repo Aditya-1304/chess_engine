@@ -15,6 +15,7 @@ pub mod see;
 pub mod thread;
 pub mod history;
 pub mod picker;
+pub mod repetition;
 pub mod bench;
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";

@@ -4,7 +4,7 @@
 //! they are converted to centipawns only when printed.
 use crate::board::Board;
 use crate::eval;
-use crate::history::{piece_to, Histories, PieceTo, NO_MOVE};
+use crate::history::{piece_to, victim, Histories, PieceTo, NO_MOVE};
 use crate::movegen;
 use crate::moves::{self, Move, MoveList};
 use crate::picker::{MovePicker, Stage};
@@ -45,9 +45,13 @@ struct Frame {
     static_eval: i32,
     mv: Move,
     piece_to: PieceTo,
+    /// What `mv` captured, as an index into the capture history.
+    victim: usize,
     excluded: Move,
     cutoffs: u32,
     double_ext: i32,
+    /// Plies by which the search of `mv` now running was shortened.
+    reduction: i32,
     /// Squares the opponent of the side to move attacks.
     threats: u64,
     tt_pv: bool,
@@ -58,9 +62,11 @@ const FRAME: Frame = Frame {
     static_eval: NONE,
     mv: 0,
     piece_to: NO_MOVE,
+    victim: 0,
     excluded: 0,
     cutoffs: 0,
     double_ext: 0,
+    reduction: 0,
     threats: 0,
     tt_pv: false,
     in_check: false,
@@ -382,7 +388,7 @@ impl SearchThread {
     /// the move already undone, if it was illegal.
     #[inline(always)]
     fn make(&mut self, b: &mut Board, m: Move, i: usize) -> bool {
-        let pt = piece_to(b, m);
+        let (pt, victim) = (piece_to(b, m), victim(b, m));
         b.make_move(m);
         if b.was_illegal() {
             b.unmake_move(m);
@@ -391,6 +397,7 @@ impl SearchThread {
         self.shared.tt.prefetch(b.zobrist_hash);
         self.stack[i].mv = m;
         self.stack[i].piece_to = pt;
+        self.stack[i].victim = victim;
         self.nodes += 1;
         true
     }
@@ -429,6 +436,13 @@ impl SearchThread {
             }
             if ply >= MAX_PLY - 1 {
                 return if in_check { 0 } else { eval::evaluate(b) };
+            }
+            // A repetition is there for the taking, so we have at least a draw.
+            if alpha < 0 && b.upcoming_repetition(ply) {
+                alpha = 0;
+                if alpha >= beta {
+                    return alpha;
+                }
             }
             // Mate distance pruning.
             alpha = alpha.max(-MATE + ply as i32);
@@ -567,6 +581,20 @@ impl SearchThread {
             }
         }
 
+        // Second look at the reduction that led here, now that the evaluation
+        // shows what the opponent's move did. Taken, so that a repeated search of
+        // this node does not apply it again.
+        let reduction = if root { 0 } else { std::mem::take(&mut self.stack[i - 1].reduction) };
+        if reduction > 0 && !in_check && excluded == 0 && self.stack[i - 1].static_eval != NONE {
+            // Positive if we are better off than before the move.
+            let swing = self.stack[i - 1].static_eval + static_eval;
+            if reduction >= 3 && swing <= 0 {
+                depth += 1;
+            } else if reduction >= 2 && depth >= 2 && swing > 166 {
+                depth -= 1;
+            }
+        }
+
         // Whole-node pruning.
         if !PV && !in_check && excluded == 0 {
             // Razoring: hopeless even with a quiet move; let captures decide.
@@ -631,7 +659,7 @@ impl SearchThread {
                 && !is_decisive(beta)
                 && !(tt_score != NONE && tt_depth >= depth - 3 && tt_score < pc_beta)
             {
-                let mut picker = MovePicker::noisy(b, tt_move, pc_beta - static_eval);
+                let mut picker = MovePicker::noisy(b, tt_move, Some(threats), pc_beta - static_eval);
                 while let Some(m) = picker.next(b, &self.hist) {
                     if !self.make(b, m, i) {
                         continue;
@@ -683,7 +711,7 @@ impl SearchThread {
             let pt = piece_to(b, m);
             let check = movegen::gives_direct_check(b, m);
             let history = if noisy {
-                self.hist.capture(b, m)
+                self.hist.capture(b, m, threats.all)
             } else {
                 self.hist.main(b, m, threats.all)
                     + self.hist.cont(prev[0], pt)
@@ -786,7 +814,9 @@ impl SearchThread {
                 r -= if noisy { 700 + history / 12 } else { history / 12 };
 
                 let d = (new_depth - r / 1024).clamp(1, new_depth.max(1) + (PV || cut_node) as i32 * (r < -1024) as i32);
+                self.stack[i].reduction = new_depth - d;
                 s = -self.search::<false>(b, -alpha - 1, -alpha, d, ply + 1, true);
+                self.stack[i].reduction = 0;
                 if s > alpha && d < new_depth {
                     new_depth += (s > best + 50) as i32;
                     new_depth -= (s < best + 8) as i32;
@@ -858,7 +888,7 @@ impl SearchThread {
             let bonus = stat_bonus(depth + (best > beta + 100) as i32);
             let malus = -stat_bonus(depth);
             if moves::is_noisy(best_move) {
-                self.hist.update_capture(b, best_move, bonus);
+                self.hist.update_capture(b, best_move, threats.all, bonus);
             } else {
                 self.hist.update_quiet(b, best_move, &prev, threats.all, bonus);
                 self.hist.update_low_ply(ply, best_move, bonus);
@@ -868,12 +898,14 @@ impl SearchThread {
                 }
             }
             for &m in noisies.as_slice() {
-                self.hist.update_capture(b, m, malus);
+                self.hist.update_capture(b, m, threats.all, malus);
             }
         } else if best_move == 0 && !root {
             // Everything failed low: the opponent's last move was a good one.
             let last = self.stack[i - 1];
-            if last.mv != 0 && !moves::is_noisy(last.mv) {
+            if moves::is_noisy(last.mv) {
+                self.hist.update_capture_for(last.piece_to, last.victim, last.mv, last.threats, stat_bonus(depth) / 2);
+            } else if last.mv != 0 {
                 let before = if ply >= 2 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
                 self.hist.update_cont(&before, last.piece_to, stat_bonus(depth));
                 self.hist.update_main_for(us.flip(), last.mv, last.threats, stat_bonus(depth) / 2);
@@ -939,6 +971,12 @@ impl SearchThread {
         if ply >= MAX_PLY - 1 {
             return if in_check { 0 } else { eval::evaluate(b) };
         }
+        if alpha < 0 && b.upcoming_repetition(ply) {
+            alpha = 0;
+            if alpha >= beta {
+                return alpha;
+            }
+        }
 
         let hash = b.zobrist_hash;
         let tt = self.shared.tt.probe(hash);
@@ -992,7 +1030,7 @@ impl SearchThread {
         let mut picker = if in_check {
             MovePicker::new(b, tt_move, self.prev_moves(i), movegen::threats(b, b.side_to_move.flip()), ply)
         } else {
-            MovePicker::noisy(b, tt_move, -60)
+            MovePicker::noisy(b, tt_move, None, -60)
         };
         let mut best_move = 0;
         let mut count = 0;

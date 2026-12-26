@@ -9,7 +9,7 @@ const PAWN_SLOTS: usize = 1024;
 /// Plies from the root that have their own butterfly table.
 pub const LOW_PLIES: usize = 5;
 /// Correction slots per thread; a power of two.
-const CORR_SLOTS: usize = 16384;
+const CORR_SLOTS: usize = 65536;
 const CORR_LIMIT: i32 = 1024;
 
 /// Index of a (piece, destination) pair: piece * 64 + square.
@@ -73,7 +73,8 @@ pub struct Histories {
     main: [[[i16; 4096]; 4]; 2],
     /// Quiet moves near the root; forgotten at the start of every search.
     low_ply: [[i16; 4096]; LOW_PLIES],
-    capture: [[i16; 6]; PIECE_TO],
+    /// Indexed by whether the target is defended, then by the captured piece.
+    capture: [[[i16; 6]; 2]; PIECE_TO],
     pawn: [[i16; PIECE_TO]; PAWN_SLOTS],
     cont: [[i16; PIECE_TO]; PIECE_TO + 1],
     corr_cont: [[i16; PIECE_TO]; PIECE_TO + 1],
@@ -90,8 +91,15 @@ fn danger(m: Move, threats: Bitboard) -> usize {
     ((threats >> moves::from_sq(m) & 1) << 1 | threats >> moves::to_sq(m) & 1) as usize
 }
 
+/// Whether the enemy can recapture on the destination of `m`.
 #[inline(always)]
-fn victim(b: &Board, m: Move) -> usize {
+fn defended(m: Move, threats: Bitboard) -> usize {
+    (threats >> moves::to_sq(m) & 1) as usize
+}
+
+/// Index of the captured piece type in the capture table.
+#[inline(always)]
+pub fn victim(b: &Board, m: Move) -> usize {
     // Queen promotions and en passant share the pawn slot.
     b.piece_type_on(moves::to_sq(m)).unwrap_or(PieceType::Pawn) as usize
 }
@@ -122,8 +130,8 @@ impl Histories {
     }
 
     #[inline(always)]
-    pub fn capture(&self, b: &Board, m: Move) -> i32 {
-        self.capture[piece_to(b, m)][victim(b, m)] as i32
+    pub fn capture(&self, b: &Board, m: Move, threats: Bitboard) -> i32 {
+        self.capture[piece_to(b, m)][defended(m, threats)][victim(b, m)] as i32
     }
 
     #[inline(always)]
@@ -141,8 +149,14 @@ impl Histories {
         self.pawn[b.keys.pawn as usize % PAWN_SLOTS][pt] as i32
     }
 
-    pub fn update_capture(&mut self, b: &Board, m: Move, bonus: i32) {
-        gravity(&mut self.capture[piece_to(b, m)][victim(b, m)], bonus, MAX_HISTORY);
+    pub fn update_capture(&mut self, b: &Board, m: Move, threats: Bitboard, bonus: i32) {
+        self.update_capture_for(piece_to(b, m), victim(b, m), m, threats, bonus);
+    }
+
+    /// Capture update for a move already made on the board; the other arguments
+    /// describe the position before it.
+    pub fn update_capture_for(&mut self, pt: PieceTo, victim: usize, m: Move, threats: Bitboard, bonus: i32) {
+        gravity(&mut self.capture[pt][defended(m, threats)][victim], bonus, MAX_HISTORY);
     }
 
     /// Butterfly update for a move `c` has already made on the board; `threats`

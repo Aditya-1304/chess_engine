@@ -34,27 +34,28 @@ pub struct MovePicker {
     noisy_only: bool,
     pub skip_quiets: bool,
     prev: [PieceTo; 4],
-    threats: Threats,
+    /// Computed on demand when the caller has none.
+    threats: Option<Threats>,
     ply: usize,
 }
 
 impl MovePicker {
     /// `threats` are the squares the opponent attacks.
     pub fn new(b: &Board, tt_move: Move, prev: [PieceTo; 4], threats: Threats, ply: usize) -> Self {
-        Self::build(b, tt_move, prev, threats, ply, 0, false)
+        Self::build(b, tt_move, prev, Some(threats), ply, 0, false)
     }
 
     /// Only captures and queen promotions that win at least `threshold`.
-    pub fn noisy(b: &Board, tt_move: Move, threshold: i32) -> Self {
+    pub fn noisy(b: &Board, tt_move: Move, threats: Option<Threats>, threshold: i32) -> Self {
         let tt = if moves::is_noisy(tt_move) { tt_move } else { 0 };
-        Self::build(b, tt, [0; 4], Threats::default(), 0, threshold, true)
+        Self::build(b, tt, [0; 4], threats, 0, threshold, true)
     }
 
     fn build(
         b: &Board,
         tt_move: Move,
         prev: [PieceTo; 4],
-        threats: Threats,
+        threats: Option<Threats>,
         ply: usize,
         threshold: i32,
         noisy_only: bool,
@@ -77,6 +78,12 @@ impl MovePicker {
             threats,
             ply,
         }
+    }
+
+    /// Squares the opponent attacks.
+    #[inline(always)]
+    fn threats(&mut self, b: &Board) -> Threats {
+        *self.threats.get_or_insert_with(|| movegen::threats(b, b.side_to_move.flip()))
     }
 
     /// Best remaining scored move (selection sort step).
@@ -124,7 +131,10 @@ impl MovePicker {
                 Stage::GenNoisy => {
                     let mut list = MoveList::new();
                     movegen::generate_noisy(b, &mut list);
-                    self.fill(&list, |m| 16 * crate::see::gain(b, m) + h.capture(b, m));
+                    if !list.is_empty() {
+                        let t = self.threats(b).all;
+                        self.fill(&list, |m| 16 * crate::see::gain(b, m) + h.capture(b, m, t));
+                    }
                     self.stage = Stage::GoodNoisy;
                 }
                 Stage::GoodNoisy => match self.select() {
@@ -148,7 +158,7 @@ impl MovePicker {
                     if !self.skip_quiets {
                         let mut list = MoveList::new();
                         movegen::generate_quiets(b, &mut list);
-                        let (t, ply) = (self.threats, self.ply);
+                        let (t, ply) = (self.threats(b), self.ply);
                         let prev = self.prev;
                         let checks = movegen::CheckSquares::new(b);
                         self.fill(&list, |m| {
