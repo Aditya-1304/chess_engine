@@ -436,6 +436,19 @@ impl Board {
         hash
     }
 
+    /// Hash of the position after `m`, to fetch its table entry early. Wrong for
+    /// castling, en passant and promotions, and when the old en passant square or
+    /// castling rights were hashed and change.
+    #[inline(always)]
+    pub fn likely_key_after(&self, m: Move) -> ZHash {
+        let keys = zobrist::keys();
+        let (from, to) = (moves::from_sq(m) as usize, moves::to_sq(m) as usize);
+        let key = |piece: u8, sq: usize| keys.pieces[(piece % 6) as usize][(piece / 6) as usize][sq];
+        let (piece, target) = (self.piece_on[from], self.piece_on[to]);
+        let taken = if target == EMPTY_PIECE { 0 } else { key(target, to) };
+        self.zobrist_hash ^ keys.side_to_move ^ key(piece, from) ^ key(piece, to) ^ taken
+    }
+
     pub fn make_move(&mut self, m: Move) {
         let keys = zobrist::keys();
         let mut hash = self.zobrist_hash;
@@ -471,10 +484,6 @@ impl Board {
         self.history.push(undo);
 
         self.plies_from_null += 1;
-        let mut dirty = nnue::Dirty::NONE;
-        if moving_piece == PieceType::King {
-            dirty.king_moved = 1 << us as u8;
-        }
 
         // Update Board State
         hash ^= keys.side_to_move;
@@ -493,13 +502,11 @@ impl Board {
                 let key = keys.pieces[PieceType::Pawn as usize][them as usize][captured_sq as usize];
                 hash ^= key;
                 self.keys.toggle(PieceType::Pawn, them, key);
-                dirty.sub[1] = (encode_piece(PieceType::Pawn, them), captured_sq);
             } else {
                 self.remove_piece(cap_pt, them, to);
                 let key = keys.pieces[cap_pt as usize][them as usize][to as usize];
                 hash ^= key;
                 self.keys.toggle(cap_pt, them, key);
-                dirty.sub[1] = (encode_piece(cap_pt, them), to);
             }
         }
 
@@ -517,13 +524,6 @@ impl Board {
             ^ keys.pieces[moving_piece as usize][us as usize][to as usize];
         hash ^= key;
         self.keys.toggle(moving_piece, us, key);
-        if moving_piece != PieceType::King {
-            dirty.sub[0] = (encode_piece(moving_piece, us), from);
-            dirty.add = (encode_piece(moving_piece, us), to);
-        } else {
-            // Kings are not features: a captured piece becomes the only removal.
-            dirty.sub.swap(0, 1);
-        }
 
         if moves::is_promotion(m) {
             let promo = moves::promotion_piece(m);
@@ -534,14 +534,11 @@ impl Board {
             hash ^= pawn_key ^ promo_key;
             self.keys.toggle(PieceType::Pawn, us, pawn_key);
             self.keys.toggle(promo, us, promo_key);
-            dirty.add = (encode_piece(promo, us), to);
         } else if let Some((rf, rt)) = castle {
             let key = keys.pieces[PieceType::Rook as usize][us as usize][rf as usize]
                 ^ keys.pieces[PieceType::Rook as usize][us as usize][rt as usize];
             hash ^= key;
             self.keys.toggle(PieceType::Rook, us, key);
-            dirty.sub[0] = (encode_piece(PieceType::Rook, us), rf);
-            dirty.add = (encode_piece(PieceType::Rook, us), rt);
         }
 
         self.en_passant = if flag == moves::DOUBLE_PAWN_PUSH_FLAG {
@@ -577,7 +574,7 @@ impl Board {
         self.side_to_move = them;
         self.zobrist_hash = hash;
 
-        self.nnue.push(dirty);
+        self.nnue.push(&self.pieces, &self.piece_on, &self.king_sq);
     }
 
     pub fn unmake_move(&mut self, m: Move) {

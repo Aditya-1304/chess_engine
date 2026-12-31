@@ -1,30 +1,31 @@
 # AdiChess Engine
 
-AdiChess is a strong, UCI-compatible chess engine written in Rust. This is the **first stable release v0.1** of the engine, featuring advanced search techniques and efficient evaluation.
+AdiChess is a strong UCI chess engine written in Rust. It has its own search and its own code for running a Stockfish neural network. In chess programs it shows up as `AdityaChess`.
+
+## Strength
+
+A match against full-strength Stockfish 18, 100 games at 10 seconds + 0.1 per move, one thread each:
+
+| Wins | Losses | Draws | Score |
+| --- | --- | --- | --- |
+| 26 | 33 | 41 | 46.5% |
+
+That is about 24 Elo behind, but 100 games only measure it to within roughly 50 Elo. Much of this strength comes from the network, which was made by the Stockfish project (see [Credits](#credits)).
 
 ## Features
 
-*   **UCI Compatible**: Works with any standard chess GUI (Arena, CuteChess, Lichess-bot, etc.). `stop`, `isready` and `quit` are handled during search.
-*   **Search**: PVS with aspiration windows, singular/double extensions and multi-cut, null move with verification, ProbCut, reverse futility, razoring, history-driven late move reductions and pruning, and quiescence with check evasions.
-*   **Move ordering**: Staged move picker with butterfly, continuation (1/2/4/6 ply), capture and pawn-structure histories.
-*   **Evaluation**: HalfKP 256x2-32-32 NNUE (Stockfish 13 architecture) with lazy accumulator updates, AVX2/AVX-VNNI inference and correction history.
-*   **Transposition Table**: Lock-less, shared between threads.
-*   **Parallel Search**: Lazy SMP.
-*   **Endgames**: Syzygy WDL probing in search, DTZ probing at the root.
+*   **Search**: principal variation search with aspiration windows, singular extensions and multi-cut, null move pruning with verification, ProbCut, reverse futility pruning, razoring, late move reductions and pruning guided by history, and quiescence search.
+*   **Move ordering**: staged move picker with butterfly, continuation, capture and pawn-structure histories.
+*   **Evaluation**: the Stockfish 19 NNUE network, run by our own Rust code with incremental updates and AVX2/AVX-VNNI, plus correction history.
+*   **Multi-threading**: Lazy SMP with a shared lock-free hash table.
+*   **Endgames**: Syzygy tablebases, both in the search and at the root.
+*   **Extras**: opening book, pondering, MultiPV, Chess960, mate search, skill levels and win/draw/loss output.
+
+The search settings were tuned over 60,000 games.
 
 ## Installation
 
-### Option 1: Download Binary (Recommended)
-
-You can download the pre-compiled binary for your operating system from the **[Releases](../../releases)** section of this repository.
-
-1.  Go to the [Releases](../../releases) page.
-2.  Download the latest version for your OS (Linux or Windows).
-3.  Extract the file and point your Chess GUI to the executable.
-
-### Option 2: Build from Source
-
-If you prefer to build the engine yourself, you will need [Rust](https://www.rust-lang.org/tools/install) installed.
+The [Releases](../../releases) page currently has only the older v0.1. For the version described here, build from source. You need [Rust](https://www.rust-lang.org/tools/install) and a 64-bit x86 processor with AVX2 (Intel Haswell, AMD Zen or newer).
 
 1.  Clone the repository:
     ```bash
@@ -32,74 +33,78 @@ If you prefer to build the engine yourself, you will need [Rust](https://www.rus
     cd chess_engine
     ```
 
-2.  Build the engine:
+2.  Download the network (94 MB, too large to keep in the repository):
     ```bash
-    rustup component add llvm-tools   # once
-    ./build.sh
+    ./download-net.sh
+    ```
+    On Windows, run this in Git Bash, or download [nn-1a298aa575a0.nnue](https://tests.stockfishchess.org/api/nn/nn-1a298aa575a0.nnue) yourself and put it in the `chess_engine` folder.
+
+3.  Build the engine:
+    ```bash
+    cargo build --release
     ```
 
-    This makes a profile-guided build, 2-3% faster than a plain `cargo build --release`, which also works (use it on Windows, or while developing).
+The engine is then `target/release/chess_engine` (`chess_engine.exe` on Windows).
 
-3.  The executable will be located at release section of repository:
-    *   **Linux/Mac**: `target/release/chess_engine`
-    *   **Windows**: `target/release/chess_engine.exe`
-
-    Builds target CPUs with AVX2 (Intel Haswell / AMD Zen or newer). For older CPUs, delete `.cargo/config.toml` first.
-
-### Development
-
-```bash
-cargo test --release                      # perft, NNUE, SEE, hashing and tablebase checks
-./target/release/chess_engine bench       # speed + node-count fingerprint of the search
-```
-
-A change meant only to make the engine faster must not change the `bench` node count. Anything that does change it should be validated with a match (e.g. `cutechess-cli`).
+On a processor without AVX2, delete `.cargo/config.toml` before building. The engine will be much slower.
 
 ## Usage
 
-AdityaChess is a command-line engine and does not have its own graphical user interface (GUI). You should use it with a chess GUI like Arena, BanksiaGUI, or CuteChess, or connect it to Lichess using `lichess-bot`.
+The engine has no board of its own. Add it to a chess program that supports UCI, such as CuteChess, BanksiaGUI or Arena, or connect it to Lichess with [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot).
 
-### Options and commands
+### Files
 
-| Option | What it does |
-| --- | --- |
-| `MultiPV` | Shows this many best lines instead of one |
-| `Skill Level` | 0 (weakest) to 20 (full strength); analysis with `go infinite` or `go mate` is always at full strength |
-| `UCI_Chess960` | Plays Chess960; castling is written as the king taking its own rook |
-| `UCI_ShowWDL` | Adds the chances of a win, draw and loss, out of 1000 |
+The engine looks for these in the working directory, next to the executable, and in the folders above it, so `target/release/chess_engine` finds the copies in the repository.
+
+| File | Needed? | Notes |
+| --- | --- | --- |
+| `nn-1a298aa575a0.nnue` | Yes | Only this exact network works. Without it the engine prints a warning and plays far weaker. |
+| `Perfect2023.bin` | Optional | Opening book, included. Turn it off with `OwnBook`. |
+| `syzygy/` | Optional | [Endgame tablebases](https://tablebase.lichess.ovh/tables/standard/). 3 to 5 pieces is plenty; 6 pieces need far more disk space. You can also set `SyzygyPath` or the `SYZYGY_PATH` environment variable. |
+
+### Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `Threads` | depends on the computer | Number of threads to search with |
+| `Hash` | 128 | Hash table size in MB |
+| `Ponder` | false | Thinks during the opponent's time |
+| `OwnBook` | true | Plays opening moves from the book |
+| `MultiPV` | 1 | Shows this many best lines |
+| `Skill Level` | 20 | 0 (weakest) to 20 (full strength). `go infinite` and `go mate` always use full strength |
+| `UCI_Chess960` | false | Plays Chess960; castling is written as the king taking its own rook |
+| `UCI_ShowWDL` | false | Adds the chances of a win, draw and loss, out of 1000 |
+| `SyzygyPath` | empty | Folder with the tablebases |
+| `Move Overhead` | 30 | Milliseconds kept back per move for delays; raise it for online play |
+
+### Commands
+
+Besides the usual UCI commands:
 
 *   `go searchmoves e2e4 d2d4 depth 15` looks only at the given moves.
-*   `go mate 4` searches until it finds a mate in at most 4 moves.
+*   `go mate 4` searches for a mate in at most 4 moves.
 *   `go perft 5` counts the positions reachable in 5 moves.
+*   `d` prints the board and `eval` prints the evaluation.
 
-### Using with Lichess-Bot
+## Development
 
-To connect the engine to Lichess, you can use `lichess-bot`.
-Follow the official instructions here: [lichess-bot-devs/lichess-bot](https://github.com/lichess-bot-devs/lichess-bot)
+```bash
+cargo test --release                   # needs the network file
+./target/release/chess_engine bench    # speed, and a node count that identifies the search
+```
 
-### Required Files for Full Potential
+A change meant only to make the engine faster must not change the `bench` node count. Test anything that does change it with a match, for example with `cutechess-cli`.
 
-To ensure the engine plays at its maximum strength, the following files should be in the working directory, next to the executable, or in a parent folder of it (running `target/release/chess_engine` finds the copies in the repository root):
+## Credits
 
-1.  **NNUE Network File** (Required)
-    *   **File Name**: `nn-62ef826d1a6d.nnue`
-    *   **Download**: [Link to Network](https://tests.stockfishchess.org/nns?network_name=nn-62ef826d1a6d&user=)
-    *   *Note*: This file is also present in the repository. You must use this exact network file.
+*   The evaluation network, `nn-1a298aa575a0.nnue`, is the work of the [Stockfish](https://github.com/official-stockfish/Stockfish) project and its contributors, and is the network of Stockfish 19. They publish their [networks](https://github.com/official-stockfish/networks) under the CC0 license.
+*   Many search ideas come from Stockfish and [Reckless](https://github.com/codedeliveryservice/Reckless), written anew for this engine.
+*   Tablebase probing uses [pyrrhic-rs](https://crates.io/crates/pyrrhic-rs).
 
-2.  **Opening Book** (Recommended)
-    *   **File Name**: `Perfect2023.bin`
-    *   *Note*: This file is included in the repository. Turn it off with the UCI option `OwnBook`.
+## Contributing
 
-3.  **Syzygy Endgame Tablebases** (Optional)
-    *   **Download**: [Lichess Tablebases](https://tablebase.lichess.ovh/tables/standard/)
-    *   Put them in a `syzygy` folder, or set the `SyzygyPath` option or `SYZYGY_PATH` environment variable.
-    *   **Recommendation**: Download 3, 4, 5 and 6-piece (only if you want super good endgames as they consume a lot of space and memory, 2-3-5 is fine) tables.
-    *   *Warning*: 7-piece tables require terabytes of disk space. Stick to 5-piece tables for standard use.
-
-## Feel free to contribute
-Reach out to me on X: [x](https://x.com/AdityaMandal_)
-Or open issue or even better contribute to this project by raising PR
+Open an issue or a pull request, or reach me on [X](https://x.com/AdityaMandal_).
 
 ## License
 
-[MIT License](LICENSE)
+The code is under the [MIT License](LICENSE).

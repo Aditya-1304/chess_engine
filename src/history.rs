@@ -1,5 +1,6 @@
 //! Move-ordering and evaluation-correction statistics gathered during search.
 use crate::board::Board;
+use crate::params as p;
 use crate::moves::{self, Move};
 use crate::types::{Bitboard, Color, PieceType};
 use std::sync::atomic::{AtomicI16, Ordering::Relaxed};
@@ -135,7 +136,52 @@ pub fn victim(b: &Board, m: Move) -> usize {
     b.piece_type_on(moves::to_sq(m)).unwrap_or(PieceType::Pawn) as usize
 }
 
+/// The table rows that apply to every quiet move of one position, looked up once.
+pub struct QuietRows<'a> {
+    main: &'a [[i16; 4096]; 4],
+    pawn: &'a [AtomicI16; PIECE_TO],
+    cont: [&'a [AtomicI16; PIECE_TO]; 4],
+    threats: Bitboard,
+}
+
+impl QuietRows<'_> {
+    /// Ordering score of a quiet move, near-root statistics aside.
+    #[inline(always)]
+    pub fn order(&self, m: Move, pt: PieceTo) -> i32 {
+        let cont = |i: usize| self.cont[i][pt].load(Relaxed) as i32;
+        (p::order_main() * self.main(m)
+            + p::order_pawn() * self.pawn(pt)
+            + p::order_cont1() * cont(0)
+            + p::order_cont2() * cont(1)
+            + p::order_cont4() * cont(2)
+            + p::order_cont6() * cont(3))
+            / 64
+    }
+
+    #[inline(always)]
+    fn main(&self, m: Move) -> i32 {
+        self.main[danger(m, self.threats)][(m & 0xFFF) as usize] as i32
+    }
+
+    #[inline(always)]
+    fn pawn(&self, pt: PieceTo) -> i32 {
+        self.pawn[pt].load(Relaxed) as i32
+    }
+}
+
 impl Histories {
+    /// `prev` holds the moves made 1, 2, 4 and 6 plies ago.
+    #[inline(always)]
+    pub fn quiet_rows(&self, b: &Board, prev: &[PieceTo; 4], threats: Bitboard) -> QuietRows<'_> {
+        let cont = &self.shared.cont;
+        QuietRows {
+            main: &self.own.main[b.side_to_move as usize],
+            pawn: self.shared.pawn_row(b),
+            cont: [&cont[prev[0]], &cont[prev[1]], &cont[prev[2]], &cont[prev[3]]],
+            threats,
+        }
+    }
+
     pub fn new(shared: Arc<SharedHistories>) -> Self {
         // SAFETY: all fields are integers; zero is valid. Boxed directly because
         // the struct is far too large for the stack.
@@ -151,7 +197,7 @@ impl Histories {
     pub fn low_ply(&self, ply: usize, m: Move) -> i32 {
         // Fixed-point reciprocal of ply + 1; dividing here is measurably slow.
         const WEIGHT: [i32; LOW_PLIES] = [6 * 1024, 3 * 1024, 2 * 1024, 1536, 1229];
-        if ply < LOW_PLIES { self.own.low_ply[ply][(m & 0xFFF) as usize] as i32 * WEIGHT[ply] / 1024 } else { 0 }
+        if ply < LOW_PLIES { self.own.low_ply[ply][(m & 0xFFF) as usize] as i32 * WEIGHT[ply] / 1024 * p::low_mul() / 1024 } else { 0 }
     }
 
     pub fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {
@@ -207,7 +253,7 @@ impl Histories {
     pub fn update_cont(&mut self, prev: &[PieceTo; 4], pt: PieceTo, bonus: i32) {
         for (i, &p) in prev.iter().enumerate() {
             if p != NO_MOVE {
-                shared_gravity(&self.shared.cont[p][pt], if i < 2 { bonus } else { bonus / 2 }, MAX_HISTORY);
+                shared_gravity(&self.shared.cont[p][pt], if i < 2 { bonus } else { bonus * p::cont_far() / 1024 }, MAX_HISTORY);
             }
         }
     }
@@ -217,14 +263,14 @@ impl Histories {
     pub fn correction(&self, b: &Board, last: PieceTo, prev2: PieceTo, prev4: PieceTo) -> i32 {
         let us = b.side_to_move as usize;
         let shared = &self.shared;
-        let mut v = 12 * shared.at(b.keys.pawn).pawn[has_queens(b)][us].load(Relaxed) as i32
-            + 8 * shared.at(b.keys.minor).minor[us].load(Relaxed) as i32
-            + 11 * shared.at(b.keys.non_pawn[0]).non_pawn[0][us].load(Relaxed) as i32
-            + 11 * shared.at(b.keys.non_pawn[1]).non_pawn[1][us].load(Relaxed) as i32;
+        let mut v = p::corr_pawn() * shared.at(b.keys.pawn).pawn[has_queens(b)][us].load(Relaxed) as i32
+            + p::corr_minor() * shared.at(b.keys.minor).minor[us].load(Relaxed) as i32
+            + p::corr_non_pawn() * shared.at(b.keys.non_pawn[0]).non_pawn[0][us].load(Relaxed) as i32
+            + p::corr_non_pawn() * shared.at(b.keys.non_pawn[1]).non_pawn[1][us].load(Relaxed) as i32;
         if last != NO_MOVE {
-            v += 8 * (self.own.corr_cont[prev2][last] as i32 + self.own.corr_cont[prev4][last] as i32);
+            v += p::corr_cont() * (self.own.corr_cont[prev2][last] as i32 + self.own.corr_cont[prev4][last] as i32);
         }
-        v / 128
+        v / 1024
     }
 
     pub fn update_correction(

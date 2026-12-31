@@ -353,7 +353,7 @@ impl SearchThread {
             let prev_score = best.score;
             self.best_changes /= 2.0;
 
-            let lean = p::optimism() * avg_score / (avg_score.abs() + 250);
+            let lean = p::optimism() * avg_score / (avg_score.abs() + p::opt_half());
             let us = board.side_to_move as usize;
             self.optimism[us] = lean;
             self.optimism[1 - us] = -lean;
@@ -611,6 +611,7 @@ impl SearchThread {
     #[inline(always)]
     fn make(&mut self, b: &mut Board, m: Move, i: usize) -> bool {
         let (pt, victim) = (piece_to(b, m), victim(b, m));
+        self.shared.tt.prefetch(b.likely_key_after(m));
         b.make_move(m);
         if b.was_illegal() {
             b.unmake_move(m);
@@ -700,7 +701,7 @@ impl SearchThread {
             if tt_score >= beta && tt_move != 0 && !tt_noisy && movegen::is_pseudo_legal(b, tt_move) {
                 let prev = self.prev_moves(i);
                 let threats = movegen::threats(b, b.side_to_move.flip()).all;
-                self.hist.update_quiet(b, tt_move, &prev, threats, (120 * depth).min(1200));
+                self.hist.update_quiet(b, tt_move, &prev, threats, (p::tt_bonus() * depth).min(1200));
                 self.punish_refuted(i, depth, 3);
             }
             if depth < 7 || self.next_agrees(b, tt_move, tt_score, beta) {
@@ -810,7 +811,7 @@ impl SearchThread {
             let last = self.stack[i - 1];
             if last.mv != 0 && last.static_eval != NONE && !moves::is_noisy(last.mv) {
                 let swing = -(last.static_eval + static_eval);
-                self.hist.update_main_for(b.side_to_move.flip(), last.mv, last.threats, (swing * 6).clamp(-900, 900));
+                self.hist.update_main_for(b.side_to_move.flip(), last.mv, last.threats, (swing * p::swing_mul()).clamp(-900, 900));
             }
         }
 
@@ -941,6 +942,9 @@ impl SearchThread {
             }
         }
 
+        // Already good enough counts as improving from here on.
+        let improving = improving || !in_check && static_eval >= beta;
+
         // Internal iterative reduction: without a TT move this node is either
         // unimportant or will be revisited with one.
         if (PV || cut_node) && depth >= 5 && tt_move == 0 && excluded == 0 {
@@ -972,13 +976,14 @@ impl SearchThread {
         let us = b.side_to_move;
         let has_pieces = b.has_non_pawn_material(us);
 
+        let checks = movegen::CheckSquares::new(b);
         while let Some(m) = picker.next(b, &self.hist) {
             if m == excluded || root && !self.wanted(m) {
                 continue;
             }
             let noisy = moves::is_noisy(m);
             let pt = piece_to(b, m);
-            let check = movegen::gives_direct_check(b, m);
+            let check = checks.given_by(b, m);
             let history = if noisy {
                 self.hist.capture(b, m, threats.all)
             } else {
@@ -996,12 +1001,12 @@ impl SearchThread {
                     if count as i32 >= (4 + depth * depth) / (2 - improving as i32) {
                         picker.skip_quiets = true;
                     }
-                    if !in_check
-                        && !check
-                        && lmr_depth <= 9
-                        && static_eval + p::fut_base() + p::fut_mul() * lmr_depth <= alpha
-                        && !is_win(alpha)
-                    {
+                    let hope = static_eval + p::fut_base() + p::fut_mul() * lmr_depth;
+                    if !in_check && !check && lmr_depth <= 9 && hope <= alpha && !is_win(alpha) {
+                        // The skipped moves might have scored this much.
+                        if !is_decisive(best) {
+                            best = best.max(hope);
+                        }
                         picker.skip_quiets = true;
                         continue;
                     }
@@ -1113,7 +1118,7 @@ impl SearchThread {
                 r += p::lmr_imp() * !improving as i32;
                 r += p::lmr_cutoff() * (self.stack[i + 1].cutoffs > 2) as i32;
                 r -= p::lmr_check() * b.in_check() as i32;
-                r -= correction.abs() * 6;
+                r -= correction.abs() * p::lmr_corr();
                 r -= history * 16 / p::lmr_hist() + p::lmr_noisy() * noisy as i32;
 
                 if !PV && !cut_node {
@@ -1126,7 +1131,7 @@ impl SearchThread {
                 self.stack[i].reduction = 0;
                 if s > alpha && d < new_depth {
                     new_depth += (s > best + p::deeper()) as i32;
-                    new_depth -= (s < best + 8) as i32;
+                    new_depth -= (s < best + p::shallower()) as i32;
                     if d < new_depth {
                         s = -self.search::<false>(b, -alpha - 1, -alpha, new_depth, ply + 1, !cut_node);
                     }
@@ -1207,7 +1212,7 @@ impl SearchThread {
         // A move that only raised alpha is worth remembering too.
         if best_move != 0 {
             let bonus = stat_bonus(depth + (best > beta + 100) as i32);
-            let malus = -stat_bonus(depth);
+            let malus = -stat_bonus(depth) * p::malus_mul() / 1024;
             if moves::is_noisy(best_move) {
                 self.hist.update_capture(b, best_move, threats.all, bonus);
             } else {
@@ -1234,7 +1239,7 @@ impl SearchThread {
             } else if last.mv != 0 {
                 let before = if ply >= 2 { self.prev_moves(i - 1) } else { [NO_MOVE; 4] };
                 self.hist.update_cont(&before, last.piece_to, stat_bonus(depth));
-                self.hist.update_main_for(us.flip(), last.mv, last.threats, stat_bonus(depth) / 2);
+                self.hist.update_main_for(us.flip(), last.mv, last.threats, stat_bonus(depth) * p::prior_main() / 1024);
             }
         }
 
@@ -1273,7 +1278,7 @@ impl SearchThread {
                     self.stack[i - 1].piece_to,
                     self.stack[i - 2].piece_to,
                     self.stack[i - 4].piece_to,
-                    (best - static_eval) * depth / 8,
+                    (best - static_eval) * depth * p::corr_rate() / 128,
                 );
             }
         }
@@ -1358,7 +1363,7 @@ impl SearchThread {
         let mut picker = if in_check {
             MovePicker::new(b, tt_move, self.prev_moves(i), movegen::threats(b, b.side_to_move.flip()), ply)
         } else {
-            MovePicker::noisy(b, tt_move, None, -60)
+            MovePicker::noisy(b, tt_move, None, -p::qs_see())
         };
         let mut best_move = 0;
         let mut count = 0;
@@ -1412,6 +1417,9 @@ impl SearchThread {
 
         if in_check && count == 0 {
             return -MATE + ply as i32;
+        }
+        if best > beta && !is_decisive(best) && !is_decisive(beta) {
+            best = (best + beta) / 2;
         }
         self.shared.tt.store(hash, TTData {
             mv: best_move,

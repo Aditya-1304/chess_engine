@@ -1,3 +1,4 @@
+use crate::params as p;
 use crate::{
   board::Board, nnue, types::{Color, PieceType}
 };
@@ -91,7 +92,7 @@ pub fn evaluate(board: &mut Board) -> i32 {
       + 8 * (count(PieceType::Knight) + count(PieceType::Bishop))
       + 13 * count(PieceType::Rook)
       + 25 * count(PieceType::Queen);
-    return (nnue::evaluate(board) * (720 + 2 * material) / 1024).clamp(-29000, 29000);
+    return (nnue::evaluate(board) * (p::eval_base() + p::eval_mat() * material / 16) / 1024).clamp(-29000, 29000);
   }
   evaluate_classical(board)
 }

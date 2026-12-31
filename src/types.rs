@@ -15,18 +15,6 @@ impl Color {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C, align(64))]
-pub struct Accumulator {
-  pub values: [i16; 256],
-}
-
-impl Default for Accumulator {
-  fn default() -> Self {
-      Accumulator { values: [0; 256] }
-  }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PieceType {

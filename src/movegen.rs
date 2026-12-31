@@ -8,11 +8,29 @@ use std::ptr;
 // --- Types & Statics ---
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_feature = "bmi2", allow(dead_code))]
 struct Magic {
     mask: Bitboard,
     magic: u64,
     attacks_idx: usize, // Offset into the global attack buffer
     shift: u32,
+}
+
+impl Magic {
+    /// Number of the attack set for `occupancy`.
+    #[inline(always)]
+    fn slot(&self, occupancy: Bitboard) -> usize {
+        // One instruction gathers the relevant squares. (AMD before Zen 3 runs it
+        // slowly; build with `-C target-feature=-bmi2` there.)
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        unsafe {
+            std::arch::x86_64::_pext_u64(occupancy, self.mask) as usize
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        {
+            ((occupancy & self.mask).wrapping_mul(self.magic) >> self.shift) as usize
+        }
+    }
 }
 
 const EMPTY_MAGIC: Magic = Magic {
@@ -93,9 +111,8 @@ pub fn get_bishop_attacks(sq: Square, occupancy: Bitboard) -> Bitboard {
         // a reference to the whole array or the static itself.
         let magic_ptr = ptr::addr_of!(BISHOP_MAGICS).cast::<Magic>().add(sq as usize);
         let m = &*magic_ptr; // Dereference just the single element
-        
-        let idx = ((occupancy & m.mask).wrapping_mul(m.magic)) >> m.shift;
-        *BISHOP_ATTACKS_PTR.add(m.attacks_idx + idx as usize)
+        let idx = m.slot(occupancy);
+        *BISHOP_ATTACKS_PTR.add(m.attacks_idx + idx)
     }
 }
 
@@ -104,9 +121,8 @@ pub fn get_rook_attacks(sq: Square, occupancy: Bitboard) -> Bitboard {
     unsafe {
         let magic_ptr = ptr::addr_of!(ROOK_MAGICS).cast::<Magic>().add(sq as usize);
         let m = &*magic_ptr;
-        
-        let idx = ((occupancy & m.mask).wrapping_mul(m.magic)) >> m.shift;
-        *ROOK_ATTACKS_PTR.add(m.attacks_idx + idx as usize)
+        let idx = m.slot(occupancy);
+        *ROOK_ATTACKS_PTR.add(m.attacks_idx + idx)
     }
 }
 
@@ -446,28 +462,14 @@ unsafe fn init_magics(
         let shift = 64 - bits;
         
         let start_idx = attack_buf.len();
-        
-        for _ in 0..size { attack_buf.push(0); }
-        
+        attack_buf.resize(start_idx + size, 0);
+        let entry = Magic { mask, magic: magics[sq], attacks_idx: start_idx, shift };
         for i in 0..size {
             let occ = occupancy_from_index(i, mask);
-            let att = attack_fn(sq as Square, occ);
-           let magic_idx = ((occ.wrapping_mul(magics[sq])).wrapping_shr(shift)) as usize;
-            // Use pointer offset to write to buffer to avoid bounds checks
-           unsafe {
-             *attack_buf.as_mut_ptr().add(start_idx + magic_idx) = att;
-           } 
+            attack_buf[start_idx + entry.slot(occ)] = attack_fn(sq as Square, occ);
         }
-
-        // Write directly to pointer offset
-        let entry = Magic {
-            mask,
-            magic: magics[sq],
-            attacks_idx: start_idx,
-            shift,
-        };
         unsafe {
-          *table_base.add(sq) = entry;
+            *table_base.add(sq) = entry;
         }
     }
 }
