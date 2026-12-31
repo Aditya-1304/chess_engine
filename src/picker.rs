@@ -2,6 +2,7 @@
 use crate::board::Board;
 use crate::history::{piece_to, Histories, PieceTo};
 use crate::movegen::{self, Threats};
+use crate::params as p;
 use crate::moves::{self, Move, MoveList};
 use crate::see::{see_ge, PIECE_VALUE};
 use crate::types::PieceType;
@@ -166,14 +167,14 @@ impl MovePicker {
                     movegen::generate_noisy(b, &mut list);
                     if !list.is_empty() {
                         let t = self.threats(b).all;
-                        self.fill(&list, |m| 16 * crate::see::gain(b, m) + h.capture(b, m, t));
+                        self.fill(&list, |m| p::order_gain() * crate::see::gain(b, m) + h.capture(b, m, t));
                     }
                     self.stage = Stage::GoodNoisy;
                 }
                 Stage::GoodNoisy => match self.select() {
                     Some((score, m)) => {
                         let threshold =
-                            if self.noisy_only { self.threshold } else { -score / 36 };
+                            if self.noisy_only { self.threshold } else { -score / p::good_div() };
                         if see_ge(b, m, threshold) {
                             return Some(m);
                         }
@@ -205,7 +206,7 @@ impl MovePicker {
                                     PieceType::Rook => t.minor,
                                     _ => t.pawn,
                                 };
-                                let v = PIECE_VALUE[piece as usize] * 12;
+                                let v = PIECE_VALUE[piece as usize] * p::order_danger();
                                 if danger >> moves::from_sq(m) & 1 != 0 {
                                     s += v;
                                 }
@@ -215,7 +216,7 @@ impl MovePicker {
                             }
                             // A check is worth trying early unless it just loses material.
                             if checks.given_by(b, m) && see_ge(b, m, -75) {
-                                s += 10000;
+                                s += p::order_check();
                             }
                             s
                         });
