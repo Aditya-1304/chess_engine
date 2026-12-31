@@ -1,0 +1,67 @@
+# Builds and tests the engine on Linux and Windows. Started by hand it only keeps
+# the packages for inspection; a version tag also puts them in a draft release.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Search fingerprint of this version: both builds must give exactly this.
+  BENCH: 222982 nodes
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x64, exe: chess_engine, flags: '' }
+          # The C runtime is linked in, so Windows users need not install one.
+          - { os: windows-latest, name: windows-x64, exe: chess_engine.exe, flags: '-C target-feature=+crt-static' }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3 ${{ matrix.flags }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./download-net.sh
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Check the search fingerprint
+        run: |
+          target/release/${{ matrix.exe }} bench | tee bench.txt
+          grep -q "^$BENCH" bench.txt
+      - name: Package
+        run: |
+          dir=chess_engine-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/release/${{ matrix.exe }} nn-*.nnue Perfect2023.bin README.md LICENSE "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$dir.zip" "$dir"; else tar -czf "$dir.tar.gz" "$dir"; fi
+          ls -l "$dir"*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            chess_engine-*.zip
+            chess_engine-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" chess_engine-* --draft --verify-tag --title "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

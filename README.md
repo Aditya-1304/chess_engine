@@ -25,7 +25,15 @@ The search settings were tuned over 60,000 games.
 
 ## Installation
 
-The [Releases](../../releases) page currently has only the older v0.1. For the version described here, build from source. You need [Rust](https://www.rust-lang.org/tools/install) and a 64-bit x86 processor with AVX2 (Intel Haswell, AMD Zen or newer).
+You need a 64-bit x86 processor with AVX2 (Intel Haswell, AMD Zen or newer).
+
+### Download
+
+Get the package for Windows or Linux from the [Releases](../../releases) page, extract it, and point your chess program at `chess_engine.exe` or `chess_engine`. Keep the files together: the engine needs the network file next to it.
+
+### Build from source
+
+You need [Rust](https://www.rust-lang.org/tools/install).
 
 1.  Clone the repository:
     ```bash
