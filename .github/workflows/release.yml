@@ -40,17 +40,21 @@ jobs:
           grep -q "^$BENCH" bench.txt
       - name: Package
         run: |
-          dir=chess_engine-${{ matrix.name }}
+          # The version is in the file names, so that testers can tell versions apart.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          dir=AdityaChess-$version-${{ matrix.name }}
           mkdir "$dir"
-          cp target/release/${{ matrix.exe }} nn-*.nnue Perfect2023.bin README.md LICENSE "$dir/"
+          exe=${{ matrix.exe }}
+          cp "target/release/$exe" "$dir/${exe/chess_engine/AdityaChess-$version}"
+          cp nn-*.nnue Perfect2023.bin README.md LICENSE "$dir/"
           if [ "$RUNNER_OS" = Windows ]; then 7z a "$dir.zip" "$dir"; else tar -czf "$dir.tar.gz" "$dir"; fi
           ls -l "$dir"*
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
-            chess_engine-*.zip
-            chess_engine-*.tar.gz
+            AdityaChess-*.zip
+            AdityaChess-*.tar.gz
           if-no-files-found: error
 
   release:
@@ -61,7 +65,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" chess_engine-* --draft --verify-tag --title "$GITHUB_REF_NAME"
+      - run: gh release create "$GITHUB_REF_NAME" AdityaChess-* --draft --verify-tag --title "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
