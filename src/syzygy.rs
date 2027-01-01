@@ -190,6 +190,10 @@ pub fn probe_root(board: &Board, tb: &SyzygyTB) -> Option<(u8, u8, u8, i32)> {
     }
 }
 
+/// Held by tests that search or probe the root, which cannot be done at the same time.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +206,7 @@ mod tests {
         if largest_table(dir) < 5 {
             return;
         }
+        let _turn = TEST_LOCK.lock();
         init_global_syzygy(dir);
         for (fen, expected) in [
             ("8/8/8/3k4/8/8/1r6/K3Q3 w - - 0 1", 1),

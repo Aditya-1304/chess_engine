@@ -98,13 +98,16 @@ pub struct Wants {
     /// From 0 to `FULL_SKILL`.
     pub skill: i32,
     pub show_wdl: bool,
+    /// How much the side to play dislikes a draw, in centipawns. It also
+    /// favours positions with many pieces left.
+    pub contempt: i32,
 }
 
 pub const FULL_SKILL: i32 = 20;
 
 impl Default for Wants {
     fn default() -> Self {
-        Wants { lines: 1, shown: 1, only: Vec::new(), mate: 0, skill: FULL_SKILL, show_wdl: false }
+        Wants { lines: 1, shown: 1, only: Vec::new(), mate: 0, skill: FULL_SKILL, show_wdl: false, contempt: 0 }
     }
 }
 
@@ -155,6 +158,9 @@ pub struct SearchThread {
     /// Added to the evaluation, by side to move: whoever stands better at the
     /// root should look for a fight, the other side for calm.
     optimism: [i32; 2],
+    /// What a draw is worth, by side to move: below zero for the side at the root
+    /// when it plays with contempt.
+    draw: [i32; 2],
     /// How often stored moves turn out best lately, up to `TRUST_MAX` either way.
     pub tt_trust: i32,
     /// Score of the previous search of this game, or `NONE`.
@@ -277,6 +283,7 @@ impl SearchThread {
             best_changes: 0.0,
             root_delta: INF,
             optimism: [0; 2],
+            draw: [0; 2],
             tt_trust: 0,
             last_score: NONE,
             stopped: false,
@@ -327,6 +334,9 @@ impl SearchThread {
         board.nnue.reset();
         self.castling = board.castling;
         self.material = material(board);
+        let contempt = self.wants.contempt * PIECE_VALUE[0] / 100;
+        self.draw[board.side_to_move as usize] = -contempt;
+        self.draw[board.side_to_move.flip() as usize] = contempt;
         self.done.clear();
         self.root_moves = legal_moves(board).into_iter().map(|mv| RootMove { mv, nodes: 0 }).collect();
         let only = &self.wants.only;
@@ -561,8 +571,14 @@ impl SearchThread {
     /// Applies optimism and history correction, and fades towards a draw as the 50-move rule nears.
     #[inline(always)]
     fn adjust_eval(&self, b: &Board, raw: i32, correction: i32) -> i32 {
-        let lean = self.optimism[b.side_to_move as usize] * (8 + b.occupancy[2].count_ones() as i32) / 100;
-        let v = (raw + lean) * (220 - b.halfmove_clock.min(100) as i32) / 220;
+        let us = b.side_to_move as usize;
+        let men = b.occupancy[2].count_ones() as i32;
+        let lean = self.optimism[us] * (8 + men) / 100;
+        // With contempt, every position with much left to play for is worth
+        // more, so that pieces stay on long before a draw is in sight.
+        let draw = self.draw[us];
+        let fight = -draw * p::contempt_eval() * men / 3200;
+        let v = draw + (raw + lean + fight - draw) * (220 - b.halfmove_clock.min(100) as i32) / 220;
         (v + correction).clamp(-WIN_BOUND + 1, WIN_BOUND - 1)
     }
 
@@ -650,19 +666,20 @@ impl SearchThread {
 
         let in_check = b.in_check();
         if !root {
+            let draw = self.draw[b.side_to_move as usize];
             if b.is_repetition(ply) {
-                return 0;
+                return draw;
             }
             if b.halfmove_clock >= 100 {
                 // Checkmate on the hundredth ply takes precedence over the draw.
-                return if in_check && legal_moves(b).is_empty() { -MATE + ply as i32 } else { 0 };
+                return if in_check && legal_moves(b).is_empty() { -MATE + ply as i32 } else { draw };
             }
             if ply >= MAX_PLY - 1 {
                 return if in_check { 0 } else { eval::evaluate(b) };
             }
             // A repetition is there for the taking, so we have at least a draw.
-            if alpha < 0 && b.upcoming_repetition(ply) {
-                alpha = 0;
+            if alpha < draw && b.upcoming_repetition(ply) {
+                alpha = draw;
                 if alpha >= beta {
                     return alpha;
                 }
@@ -721,7 +738,7 @@ impl SearchThread {
                         let (s, bound) = match wdl {
                             WdlProbeResult::Win => (TB_WIN - ply as i32, Bound::Lower),
                             WdlProbeResult::Loss => (-TB_WIN + ply as i32, Bound::Upper),
-                            _ => (0, Bound::Exact),
+                            _ => (self.draw[b.side_to_move as usize], Bound::Exact),
                         };
                         if bound == Bound::Exact
                             || (bound == Bound::Lower && s >= beta)
@@ -1202,7 +1219,7 @@ impl SearchThread {
             } else if in_check {
                 -MATE + ply as i32
             } else {
-                0
+                self.draw[b.side_to_move as usize]
             };
         }
 
@@ -1295,15 +1312,16 @@ impl SearchThread {
         if PV {
             self.sel_depth = self.sel_depth.max(ply + 1);
         }
+        let draw = self.draw[b.side_to_move as usize];
         if b.is_repetition(ply) || b.halfmove_clock >= 100 {
-            return 0;
+            return draw;
         }
         let in_check = b.in_check();
         if ply >= MAX_PLY - 1 {
             return if in_check { 0 } else { eval::evaluate(b) };
         }
-        if alpha < 0 && b.upcoming_repetition(ply) {
-            alpha = 0;
+        if alpha < draw && b.upcoming_repetition(ply) {
+            alpha = draw;
             if alpha >= beta {
                 return alpha;
             }
@@ -1464,6 +1482,22 @@ impl Tried {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// White is a queen down and can only give perpetual check.
+    #[test]
+    fn contempt_makes_draws_worse_but_still_takes_them() {
+        use crate::thread::ThreadPool;
+        use std::sync::atomic::AtomicBool;
+        let _turn = syzygy::TEST_LOCK.lock();
+        let board = Board::from_fen("5rk1/5p1p/5Q2/8/8/1q5P/r4PP1/6K1 w - - 0 1").unwrap();
+        for contempt in [0, 20, 50] {
+            let mut pool = ThreadPool::new(1, 16, Arc::new(AtomicBool::new(false)));
+            pool.wants.contempt = contempt;
+            let r = pool.search(&board, 10, TimeManager::unlimited(), true);
+            assert_eq!(r.score, -contempt * PIECE_VALUE[0] / 100);
+            assert_eq!(moves::format(r.pv[0]), "f6g5");
+        }
+    }
 
     #[test]
     fn chances_add_up() {

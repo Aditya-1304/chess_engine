@@ -112,4 +112,5 @@ params! {
     tt_bonus = 116, 20, 260, 12;
     lmr_corr = 6, 0, 16, 1;
     shallower = 16, 0, 40, 3;
+    contempt_eval = 100, 0, 400, 25;
 }

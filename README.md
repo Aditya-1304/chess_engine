@@ -80,6 +80,7 @@ The engine looks for these in the working directory, next to the executable, and
 | `OwnBook` | true | Plays opening moves from the book |
 | `MultiPV` | 1 | Shows this many best lines |
 | `Skill Level` | 20 | 0 (weakest) to 20 (full strength). `go infinite` and `go mate` always use full strength |
+| `Contempt` | 0 | Avoids draws against weaker opponents, 0 to 100: a draw counts as this many centipawns worse, and positions with many pieces as better. 50 gained about 28 Elo against an engine 240 Elo weaker, and lost about 10 against an equal one. Not used in analysis |
 | `UCI_Chess960` | false | Plays Chess960; castling is written as the king taking its own rook |
 | `UCI_ShowWDL` | false | Adds the chances of a win, draw and loss, out of 1000 |
 | `SyzygyPath` | empty | Folder with the tablebases |

@@ -24,6 +24,7 @@ struct Engine {
     own_book: bool,
     chess960: bool,
     skill: i32,
+    contempt: i32,
     overhead: u64,
 }
 
@@ -40,6 +41,7 @@ pub fn main_loop() {
             own_book: true,
             chess960: false,
             skill: FULL_SKILL,
+            contempt: 0,
             overhead: DEFAULT_OVERHEAD,
         };
         if e.book.file.is_none() {
@@ -109,6 +111,7 @@ impl Engine {
                 println!("option name Ponder type check default false");
                 println!("option name MultiPV type spin default 1 min 1 max 256");
                 println!("option name Skill Level type spin default {FULL_SKILL} min 0 max {FULL_SKILL}");
+                println!("option name Contempt type spin default 0 min 0 max 100");
                 println!("option name UCI_Chess960 type check default false");
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name SyzygyPath type string default <empty>");
@@ -154,6 +157,14 @@ impl Engine {
             ("ownbook", _) => self.own_book = value.eq_ignore_ascii_case("true"),
             ("multipv", Some(n)) => self.pool.wants.lines = n.clamp(1, 256),
             ("skill level", Some(n)) => self.skill = n.min(FULL_SKILL as usize) as i32,
+            ("contempt", Some(n)) => {
+                let n = n.min(100) as i32;
+                if n != self.contempt {
+                    // Stored scores were made with the old value of a draw.
+                    self.contempt = n;
+                    self.pool.clear();
+                }
+            }
             ("uci_chess960", _) => self.chess960 = value.eq_ignore_ascii_case("true"),
             ("uci_showwdl", _) => self.pool.wants.show_wdl = value.eq_ignore_ascii_case("true"),
             ("move overhead", Some(n)) => self.overhead = n.min(5000) as u64,
@@ -270,6 +281,8 @@ impl Engine {
         let tm = TimeManager::new(&clock, self.overhead, self.board.fullmove_number);
         // Analysis is always done at full strength.
         self.pool.wants.skill = if analysis || mate > 0 { FULL_SKILL } else { self.skill };
+        // Nor does analysis take sides.
+        self.pool.wants.contempt = if analysis || mate > 0 { 0 } else { self.contempt };
         self.pool.wants.mate = mate;
         self.pool.wants.only = only;
         let r = self.pool.search(&self.board, depth, tm, false);
